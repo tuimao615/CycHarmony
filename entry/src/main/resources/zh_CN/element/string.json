@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "次元城动画 鸿蒙客户端"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "次元城动画"
+    },
+    {
+      "name": "app_name",
+      "value": "次元城动画"
+    }
+  ]
+}

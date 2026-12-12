@@ -1,0 +1,9 @@
+{
+  "modelVersion": "6.0.0",
+  "name": "cyc-harmony",
+  "version": "1.0.0",
+  "description": "次元城动画 鸿蒙版",
+  "dependencies": {},
+  "devDependencies": {},
+  "dynamicDependencies": {}
+}

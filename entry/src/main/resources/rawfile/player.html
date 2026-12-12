@@ -1,0 +1,54 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#000;overflow:hidden}
+  video{width:100%;height:100%;object-fit:contain;background:#000;outline:none}
+  #tip{position:fixed;left:0;right:0;top:45%;color:#b9b9be;font:14px/1.6 -apple-system,sans-serif;text-align:center;display:none;padding:0 24px}
+</style>
+</head>
+<body>
+<video id="v" controls playsinline webkit-playsinline x5-playsinline></video>
+<div id="tip"></div>
+<script src="hls.min.js"></script>
+<script>
+var v = document.getElementById('v');
+var tip = document.getElementById('tip');
+var hls = null;
+
+function showTip(t) { tip.textContent = t; tip.style.display = 'block'; }
+
+function start(url) {
+  tip.style.display = 'none';
+  try {
+    if (hls) { hls.destroy(); hls = null; }
+    if (window.Hls && Hls.isSupported()) {
+      hls = new Hls({ enableWorker: true, lowLatencyMode: false, maxBufferLength: 30, backBufferLength: 30 });
+      hls.loadSource(url);
+      hls.attachMedia(v);
+      hls.on(Hls.Events.MANIFEST_PARSED, function () {
+        v.play().catch(function () {});
+      });
+      hls.on(Hls.Events.ERROR, function (evt, data) {
+        if (data && data.fatal) {
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            try { hls.startLoad(); return; } catch (e) {}
+          }
+          showTip('播放失败：' + data.type + ' / ' + data.details);
+        }
+      });
+    } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
+      v.src = url;
+      v.play().catch(function () {});
+    } else {
+      showTip('当前内核不支持 HLS 播放');
+    }
+  } catch (e) {
+    showTip('播放出错：' + e);
+  }
+}
+</script>
+</body>
+</html>

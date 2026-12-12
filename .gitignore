@@ -1,0 +1,45 @@
+# ===== 依赖 =====
+/node_modules
+/oh_modules
+**/oh_modules
+
+# ===== 构建产物 =====
+/build
+**/build
+/.hvigor
+**/.hvigor
+
+# ===== 原生构建缓存 =====
+/.cxx
+**/.cxx
+/.clangd
+/.test
+
+# ===== 预览 =====
+/.preview
+**/.preview
+
+# ===== IDE / 本地配置 =====
+/.idea
+**/.idea
+/local.properties
+
+# ===== 签名（切勿提交）=====
+/.sign
+**/.sign
+**/*.p12
+**/*.cer
+**/*.p7b
+**/*.csr
+**/signature/
+
+# ===== 安装包产物 =====
+*.hap
+*.app
+*.har
+*.hsp
+
+# ===== 系统 =====
+.DS_Store
+Thumbs.db
+*.log

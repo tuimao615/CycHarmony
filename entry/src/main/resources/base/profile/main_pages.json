@@ -1,0 +1,16 @@
+{
+  "src": [
+    "pages/Index",
+    "pages/PlayerPage",
+    "pages/SearchPage",
+    "pages/FeedPage",
+    "pages/LoginPage",
+    "pages/RegisterPage",
+    "pages/HistoryPage",
+    "pages/FavoritesPage",
+    "pages/SettingsPage",
+    "pages/NoticePage",
+    "pages/TopicListPage",
+    "pages/DownloadPage"
+  ]
+}
