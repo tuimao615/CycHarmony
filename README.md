@@ -9,65 +9,135 @@ Android 原版（`com.ynwtandroid.fork.xl`）的鸿蒙重写版：纯 ArkTS + Ar
 
 | 项 | 要求 |
 |---|---|
-| 路径 | **必须纯英文**（hvigor 拒绝中文路径，报 `Invalid project path`） |
-| DevEco Studio | 5.0+（本工程用 26.0.1 验证） |
+| DevEco Studio | 5.0 及以上（本工程在 26.0.1 上验证） |
 | SDK | 编译 API 26，兼容 API 12（`5.0.0(12)`） |
-| 真机 | HarmonyOS 5.x / 6.x / 7.x |
+| 手机 | HarmonyOS 5.x / 6.x / 7.x |
+| 工程路径 | **纯英文、无空格** |
 
-> 从 GitHub 拉下来后，把整个目录放到纯英文路径（如 `D:\CycHarmony`）再打开。
+### 关于路径（很重要）
+
+hvigor 不接受中文路径，检测到中文会直接报 `Invalid project path` 并中断构建。所以**克隆时就要挑好位置**，不要事后挪：
+
+- Windows：`D:\Projects\CycHarmony`
+- macOS：`~/Projects/CycHarmony`
+
+注意放在桌面、文档这类目录下通常也会失败，因为完整路径里带着中文用户名（如 `C:\Users\张三\Desktop\...`）。
 
 ---
 
-## 2. 一键部署到 GitHub
-
-本仓库已包含 `.gitignore`（自动忽略 `build/`、`oh_modules/`、`.hvigor/`、`.sign/`、签名文件、`*.hap` 产物等），拉下来后直接推送即可：
+## 2. 获取代码
 
 ```bash
-# 解压 / 克隆后进入工程目录
+git clone https://github.com/tuimao615/CycHarmony.git CycHarmony
 cd CycHarmony
-
-git init
-git add .
-git commit -m "feat: 次元城动画 鸿蒙版"
-
-# 首次推送到你的 GitHub 仓库
-git remote add origin https://github.com/<你的用户名>/<仓库名>.git
-git branch -M main
-git push -u origin main
 ```
 
-**注意**：`build-profile.json5` 里的 `signingConfigs` 已清空，仓库里**不含任何签名/密钥**。首次本地构建前，在 DevEco Studio 里 `Project Structure → Signing Configs` 勾选「Automatically generate signature」（需登录华为账号）即可生成你自己的 debug 签名。
+> 这是私有仓库，需要仓库所有者先把你的 GitHub 账号加为协作者（Settings → Collaborators），你才能 clone。没有权限时可以直接让对方打包 ZIP 给你，解压到纯英文路径即可。
+
+**本仓库不含任何签名文件**：`.gitignore` 已排除 `.p12` / `.cer` / `.p7b` 等证书，`build-profile.json5` 里的 `signingConfigs` 也是空的。签名需要你自己用自己的华为账号生成，见第 4 节。
 
 ---
 
-## 3. 构建与运行
+## 3. 在 DevEco Studio 中打开
 
-### 命令行构建
+1. `File → Open`，选中**工程根目录**（即同时含 `build-profile.json5`、`oh-package.json5` 的那一层，不要选到 `entry` 子目录）；
+2. 首次打开会 Sync，自动下载 ohpm 依赖，等进度条走完；
+3. 如果提示缺少 SDK，按提示安装 API 26 对应的 SDK 后再 Sync 一次。
 
-```bash
-export JAVA_HOME="D:/software/DevEco Studio/jbr"
-export PATH="$JAVA_HOME/bin:D:/software/DevEco Studio/tools/node:$PATH"
-export DEVECO_SDK_HOME="D:/software/DevEco Studio/sdk"
-"D:/software/DevEco Studio/tools/hvigor/bin/hvigorw.bat" assembleHap \
+---
+
+## 4. 生成你自己的签名
+
+1. DevEco Studio 右上角登录**华为账号**（需已实名）；
+2. `File → Project Structure → Project → Signing Configs`；
+3. 勾选 **Automatically generate signature**，等它自动创建调试证书和 Profile。
+
+这一步会改 `build-profile.json5`，属于你的本机配置。**请不要把这个改动提交回仓库**，否则会把别人的签名信息覆盖掉。
+
+手机需要登录同一个华为账号，否则安装时会校验失败。
+
+---
+
+## 5. 构建
+
+### 图形界面
+
+`Build → Build Hap(s)/APP(s) → Build Hap(s)`，或者直接点 `Run 'entry'`（会自动完成构建、签名、安装、启动）。
+
+### 命令行
+
+需要三个环境变量，下面的路径按你自己的安装位置替换。Windows 用 DevEco 默认安装位置举例：
+
+```powershell
+$env:JAVA_HOME = "C:\Program Files\Huawei\DevEco Studio\jbr"
+$env:DEVECO_SDK_HOME = "C:\Program Files\Huawei\DevEco Studio\sdk"
+$env:Path = "$env:JAVA_HOME\bin;C:\Program Files\Huawei\DevEco Studio\tools\node;$env:Path"
+
+& "C:\Program Files\Huawei\DevEco Studio\tools\hvigor\bin\hvigorw.bat" assembleHap `
   --mode module -p product=default -p buildMode=debug --no-daemon
 ```
 
-产物：`entry/build/default/outputs/default/entry-default-unsigned.hap`。
+macOS：
 
-### 装到手机
+```bash
+export JAVA_HOME="/Applications/DevEco-Studio.app/Contents/jbr/Contents/Home"
+export DEVECO_SDK_HOME="/Applications/DevEco-Studio.app/Contents/sdk"
+export PATH="$JAVA_HOME/bin:/Applications/DevEco-Studio.app/Contents/tools/node/bin:$PATH"
 
-1. DevEco 打开工程 → **Project Structure → Signing Configs** → 勾选 **Automatically generate signature**；
-2. 手机开启开发者模式 + USB 调试；
-3. 点 **Run**（或 `hdc install` 安装签过名的 hap）。
+"/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw" assembleHap \
+  --mode module -p product=default -p buildMode=debug --no-daemon
+```
+
+> 找不到安装目录时：Windows 用 `where hvigorw`，macOS 用 `which hvigorw`；也可以直接在 DevEco 里看 `Settings → Build, Execution, Deployment → Hvigor` 显示的路径。
+
+产物在 `entry/build/default/outputs/default/` 下：
+
+| 情况 | 产物 |
+|---|---|
+| 已配置签名（第 4 节） | `entry-default-signed.hap` |
+| 未配置签名 | `entry-default-unsigned.hap`（不能直接装到手机） |
 
 ---
 
-## 4. 目录结构
+## 6. 装到自己的鸿蒙手机
+
+### 手机端准备
+
+1. `设置 → 关于本机`，连续点击**版本号** 7 次，开启开发者模式；
+2. `设置 → 系统和更新 → 开发人员选项`，打开 **USB 调试**；
+3. 部分机型还需要打开 **“仅充电”模式下允许 ADB 调试**（有的系统叫“允许调试”）。
+
+### 用 DevEco 安装（推荐）
+
+1. USB 连接电脑，手机弹出的授权窗口选**允许**，建议勾选“始终允许”；
+2. 如果只弹出充电提示，下拉通知栏把 USB 连接方式改成**传输文件**；
+3. DevEco 右上角设备下拉框里出现你的机型后，点 `Run 'entry'`，装完自动启动。
+
+### 用命令行安装
+
+```bash
+# 先确认设备已识别，正常会列出设备序列号
+hdc list targets
+
+# 安装（-r 表示覆盖安装）
+hdc install -r entry/build/default/outputs/default/entry-default-signed.hap
+```
+
+`hdc` 在 DevEco 安装目录里：
+
+- Windows：`<DevEco 安装目录>\sdk\default\openharmony\toolchains\hdc.exe`
+- macOS：`/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc`
+
+国内机型如果 `hdc list targets` 输出 `unauthorized`，说明手机上还没点“允许”，重新插拔一次再点确认。
+
+---
+
+## 7. 目录结构
 
 ```
 CycHarmony/
 ├── AppScope/app.json5                  bundleName = top.cycdm.cycapp
-├── build-profile.json5                 模块与签名配置（签名已清空）
+├── build-profile.json5                 模块与签名配置（签名留空）
 ├── oh-package.json5                    根依赖
 ├── .gitignore                          Git 忽略规则
 ├── README.md
@@ -111,7 +181,7 @@ CycHarmony/
 
 ---
 
-## 5. 接口对接
+## 8. 接口对接
 
 - Base：`https://mapi.cycback.org`
 - 默认带 `app_name=cyc_android`、`X-App-Name: cyc_android`
@@ -145,7 +215,7 @@ CycHarmony/
 
 ---
 
-## 6. 播放
+## 9. 播放
 
 真实片源是 **CMAF/fMP4 的 HLS**：`#EXT-X-MAP` + `EXT-X-BYTERANGE`，分片文件后缀是 `.pdf`、Content-Type 是 `application/pdf`，CDN 支持 Range 且 `Access-Control-Allow-Origin: *`。
 
@@ -158,7 +228,7 @@ CycHarmony/
 
 ---
 
-## 7. 功能清单
+## 10. 功能清单
 
 **已实现**：
 
@@ -179,14 +249,22 @@ CycHarmony/
 
 ---
 
-## 8. 调试
+## 11. 调试
+
+看日志：
 
 ```bash
 hdc hilog | findstr Cyc
 ```
 
+（macOS / Linux 把 `findstr` 换成 `grep`）
+
 | 现象 | 排查 |
 |---|---|
+| 打开工程报 `Invalid project path` | 路径含中文，换到纯英文路径重新打开 |
+| 编译报缺 SDK | 按提示安装 API 26 SDK 后重新 Sync |
+| 构建出的 hap 装不上、提示签名错误 | 手机和 DevEco 登录的不是同一个华为账号，或没做第 4 节的自动签名 |
+| `hdc list targets` 显示 `unauthorized` | 手机上还没允许调试，重新插拔并点“允许” |
 | 首页空白 | 网络 / DNS；`mapi.cycback.org` 是否可达 |
 | 点播放提示登录 | `play-url` 必须登录 |
 | 系统播放器黑屏 | 会自动切兼容模式；若仍黑，检查 hls.js 是否加载 |
