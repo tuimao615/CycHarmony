@@ -261,7 +261,7 @@ export struct HomeTab {
       .listDirection(Axis.Horizontal)
       .scrollBar(BarState.Off)
       .padding({ left: Theme.pagePadding, right: Theme.pagePadding })
-      .height(196)
+      .height('auto')
     }
   }
 
@@ -307,7 +307,7 @@ export struct HomeTab {
       .listDirection(Axis.Horizontal)
       .scrollBar(BarState.Off)
       .padding({ left: Theme.pagePadding, right: Theme.pagePadding })
-      .height(132)
+      .height('auto')
     }
   }
 
@@ -338,7 +338,7 @@ export struct HomeTab {
       .listDirection(Axis.Horizontal)
       .scrollBar(BarState.Off)
       .padding({ left: Theme.pagePadding, right: Theme.pagePadding })
-      .height(214)
+      .height('auto')
     }
   }
 
@@ -359,12 +359,6 @@ export struct HomeTab {
               ForEach(this.groups, (g: HomeGroup) => {
                 this.groupRow(g)
               }, (g: HomeGroup) => g.id.toString())
-              Text('已经到底啦')
-                .fontSize(11)
-                .fontColor(Theme.sub2)
-                .width('100%')
-                .textAlign(TextAlign.Center)
-                .padding({ top: 18, bottom: 24 })
             }
             .width('100%')
           }

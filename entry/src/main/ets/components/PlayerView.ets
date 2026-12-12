@@ -5,6 +5,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { Api, ApiError } from '../common/Api';
 import { Theme } from '../common/Theme';
 import { Utils } from '../common/Utils';
+import { BiliEpisode, BiliSeason, BiliSeasonDetail, ExternalDanmaku } from '../common/ExternalDanmaku';
 import {
   CommentItem, DanmakuBody, DanmakuItem, PlayFrom, PlayUrl, ReportBody, Section, UserInfo, VideoCard, VideoDetail
 } from '../model/Types';
@@ -16,13 +17,43 @@ interface ActiveDm {
   start: number;
   lane: number;
   width: number;
+  /** 滚动弹幕：vp/视频秒 */
   speed: number;
+  /** 0 滚动 / 1 顶部 / 2 底部 */
+  mode: number;
+  /** 顶部、底部弹幕停留的秒数 */
+  dur: number;
 }
 
-/** 弹幕可选颜色（十进制 RGB） */
-const DM_COLORS: number[] = [
-  16777215, 16726832, 16739125, 16754483, 16767370, 16771405, 15262538, 9159498, 5036388, 3135190, 4886745
-];
+/** B 站目录绑定缓存（存 preferences，key = bili_map_<videoId>） */
+interface BiliMapStore {
+  sid: number;
+  title: string;
+  cids: number[];
+  off: number;
+}
+
+/** 左右滑动快进快退：横向滑满一屏宽度对应的基准秒数占视频总时长的比例 */
+const SWIPE_FULL_RATIO: number = 0.06;
+/** 基准秒数的上下限（秒） */
+const SWIPE_FULL_MIN: number = 60;
+const SWIPE_FULL_MAX: number = 180;
+/** 速度加权上限：手速再快，单个位移的换算倍率也不会超过这个值 */
+const SWIPE_BOOST_MAX: number = 2.5;
+/** 拖动过程中让画面跟随跳转的最小间隔（毫秒） */
+const SWIPE_SEEK_GAP: number = 130;
+
+/**
+ * 弹幕可选颜色（十进制 RGB）：与官网页端插件 COLOR 调色板一致
+ * #FFFFFF / #E97F84 / #FFD166 / #8BD3DD / #A8DADC
+ */
+const DM_COLORS: number[] = [16777215, 15302532, 16765286, 9163741, 11066076];
+
+/** 弹幕速度档位：一条弹幕横向穿过整屏所需的视频秒数（对齐官网页端 SPEED 极慢…极快） */
+const DM_SPEED_SEC: number[] = [10, 7.5, 5, 2.5, 1];
+const DM_SPEED_NAME: string[] = ['极慢', '较慢', '适中', '较快', '极快'];
+/** 顶部 / 底部固定弹幕的停留秒数（官网页端 lockTime: 3） */
+const DM_LOCK_TIME: number = 3;
 
 @Component
 export struct PlayerView {
@@ -41,6 +72,11 @@ export struct PlayerView {
   @State recs: VideoCard[] = [];
   @State comments: CommentItem[] = [];
   @State commentTotal: number = 0;
+  @State cmText: string = '';
+  @State cmSending: boolean = false;
+  @State cmErr: string = '';
+  @State cmReplyId: number = 0;
+  @State cmReplyName: string = '';
   @State infoTab: number = 0;
   @State favCategory: string = '';
 
@@ -78,15 +114,55 @@ export struct PlayerView {
   @State dmOpacity: number = 0.78;
   @State dmScale: number = 0.5;
   @State dmArea: number = 0;
+  @State dmSpeedSec: number = 5;
+  @State dmSync: boolean = true;
+  @State dmAnti: boolean = true;
   @State blkBottom: boolean = false;
   @State blkTop: boolean = false;
   @State blkScroll: boolean = false;
   @State blkColor: boolean = false;
+  /** 发送弹幕的显示模式：0 滚动 / 1 顶部 / 2 底部 */
+  @State dmMode: number = 0;
+
+  // ---------- 外部弹幕源 ----------
+  /** self 本站 / bili 哔哩哔哩 / ddp 弹弹play */
+  @State dmSrc: string = 'self';
+  @State showDmSrc: boolean = false;
+  @State dmSrcBusy: boolean = false;
+  @State dmSrcNote: string = '';
+  /** B 站搜到的候选番剧 */
+  @State biliCands: BiliSeason[] = [];
+  @State biliBoundTitle: string = '';
+  /** 绑定后缓存的每集 cid（下标 = B 站剧集顺序） */
+  @State biliCids: number[] = [];
+  /** 本站第 N 集 ↔ B 站第 N+offset 集的偏移，用户可手动微调 */
+  @State biliOffset: number = 0;
+  @State ddpReady: boolean = false;
+  @State biliLink: string = '';
+  private ddpAppId: string = '';
+  private ddpSecret: string = '';
+  private ddpEpiCache: Map<string, number> = new Map();
 
   // ---------- 画面比例 ----------
   @State videoBoxW: number = 320;
   @State videoBoxH: number = 180;
   @State rootW: number = 0;
+
+  // ---------- 左右滑动快进快退 ----------
+  @State seekHint: boolean = false;
+  @State seekTarget: number = 0;
+  @State seekDelta: number = 0;
+  @State seekDir: number = 1;
+  private swipeActive: boolean = false;
+  private swipeBase: number = 0;
+  private swipeBoost: number = 1;
+  private swipeSeekAt: number = 0;
+  private swipeW: number = 360;
+  private swipeH: number = 202;
+  private downY: number = -1;
+  private touchSlider: boolean = false;
+  private seekHoldUntil: number = 0;
+  private seekHintTimer: number = -1;
 
   // ---------- 内部 ----------
   @StorageLink('cyc_user') @Watch('onUserChanged') user: UserInfo | null = null;
@@ -111,24 +187,38 @@ export struct PlayerView {
   private dmActive: ActiveDm[] = [];
   private dmCursor: number = 0;
   private localDm: DanmakuItem | null = null;
-  private laneFree: number[] = [];
+  private laneFreeS: number[] = [];
+  private laneFreeT: number[] = [];
+  private laneFreeB: number[] = [];
+  private dmRR: number = 0;
   private tickTimer: number = -1;
   private hideTimer: number = -1;
   private lockTimer: number = -1;
   private lastReport: number = 0;
   private basePos: number = 0;
   private baseTs: number = 0;
+  // 实际推进速率：给 smoothTime 用。与 this.speed 分开，播放器不支持变速时靠 timeUpdate 观测纠正
+  private rateEst: number = 1;
+  private lastVPos: number = -1;
+  private lastVTs: number = 0;
+  private dmTick: number = 0;
+  private needSizeCheck: boolean = true;
+  private dmClock: number = 0;
+  private dmClockTs: number = 0;
   private starting: boolean = false;
   private autoSkipped: boolean = false;
   private autoNextDone: boolean = false;
   private skipSec: number = 90;
   private autoSkipOn: boolean = false;
+  /** 偏好设置（含弹幕源）读完再开播，避免首帧用错弹幕源 */
+  private prefsReady: Promise<void> = Promise.resolve();
 
   // 兼容内核
   @State useWeb: boolean = false;
   @State webReady: boolean = false;
   private webCtrl: webview.WebviewController = new webview.WebviewController();
   private epScroller: Scroller = new Scroller();
+  private infoScroller: Scroller = new Scroller();
   private currentUrl: string = '';
 
   // ---------- 生命周期 ----------
@@ -138,7 +228,7 @@ export struct PlayerView {
     this.measureVideo();
     this.applyPortraitImmersive();
     this.keepScreenOn(true);
-    this.loadPrefs();
+    this.prefsReady = this.loadPrefs();
     this.updateClock();
     this.startTick();
     this.init();
@@ -146,6 +236,7 @@ export struct PlayerView {
   }
 
   aboutToDisappear(): void {
+    this.cancelSwipe();
     this.report();
     this.keepScreenOn(false);
     this.stopTimers();
@@ -194,37 +285,60 @@ export struct PlayerView {
     }
   }
 
-  private loadPrefs(): void {
-    Api.readLocal('danmaku_on', '1').then((v) => {
-      this.danmakuOn = v === '1';
-    });
-    Api.readLocal('auto_skip', '0').then((v) => {
-      this.autoSkipOn = v === '1';
-    });
-    Api.readLocal('skip_sec', '90').then((v) => {
-      const n = Number(v);
-      if (!isNaN(n) && n > 0) {
-        this.skipSec = n;
-      }
-    });
-    Api.readLocal('dm_opacity', '0.78').then((v) => {
-      const n = Number(v);
-      if (!isNaN(n) && n > 0.1) {
-        this.dmOpacity = n;
-      }
-    });
-    Api.readLocal('dm_scale', '0.4').then((v) => {
-      const n = Number(v);
-      if (!isNaN(n) && n > 0.1) {
-        this.dmScale = n;
-      }
-    });
-    Api.readLocal('dm_area', '0').then((v) => {
-      const n = Number(v);
-      if (!isNaN(n) && n >= 0 && n <= 3) {
-        this.dmArea = n;
-      }
-    });
+  private async loadPrefs(): Promise<void> {
+    this.danmakuOn = (await Api.readLocal('danmaku_on', '1')) === '1';
+    this.autoSkipOn = (await Api.readLocal('auto_skip', '0')) === '1';
+    const skip = Number(await Api.readLocal('skip_sec', '90'));
+    if (!isNaN(skip) && skip > 0) {
+      this.skipSec = skip;
+    }
+    const op = Number(await Api.readLocal('dm_opacity', '0.78'));
+    if (!isNaN(op) && op > 0.1) {
+      this.dmOpacity = op;
+    }
+    const sc = Number(await Api.readLocal('dm_scale', '0.4'));
+    if (!isNaN(sc) && sc > 0.1) {
+      this.dmScale = sc;
+    }
+    const ar = Number(await Api.readLocal('dm_area', '0'));
+    if (!isNaN(ar) && ar >= 0 && ar <= 3) {
+      this.dmArea = ar;
+    }
+    const sp = Number(await Api.readLocal('dm_speed', '5'));
+    if (!isNaN(sp) && sp >= 1 && sp <= 10) {
+      this.dmSpeedSec = sp;
+    }
+    this.dmSync = (await Api.readLocal('dm_sync', '1')) === '1';
+    this.dmAnti = (await Api.readLocal('dm_anti', '1')) === '1';
+    this.blkTop = (await Api.readLocal('dm_blk_top', '0')) === '1';
+    this.blkBottom = (await Api.readLocal('dm_blk_bottom', '0')) === '1';
+    this.blkScroll = (await Api.readLocal('dm_blk_scroll', '0')) === '1';
+    this.blkColor = (await Api.readLocal('dm_blk_color', '0')) === '1';
+    // 外部弹幕：来源 + 弹弹play 凭证 + 本番剧的 B 站绑定
+    const src = await Api.readLocal('dm_source', 'self');
+    this.dmSrc = (src === 'bili' || src === 'ddp') ? src : 'self';
+    this.ddpAppId = await Api.readLocal('ddp_appid', '');
+    this.ddpSecret = await Api.readLocal('ddp_secret', '');
+    this.ddpReady = this.ddpAppId.length > 0 && this.ddpSecret.length > 0;
+    this.restoreBiliMap(await Api.readLocal(this.biliMapKey(), ''));
+  }
+
+  private biliMapKey(): string {
+    return 'bili_map_' + this.videoId;
+  }
+
+  private restoreBiliMap(raw: string): void {
+    if (raw.length === 0) {
+      return;
+    }
+    try {
+      const obj = JSON.parse(raw) as BiliMapStore;
+      this.biliBoundTitle = obj.title ?? '';
+      this.biliCids = obj.cids ?? [];
+      this.biliOffset = obj.off ?? 0;
+    } catch (e) {
+      // 坏数据忽略
+    }
   }
 
   private updateClock(): void {
@@ -235,6 +349,7 @@ export struct PlayerView {
   }
 
   private async init(): Promise<void> {
+    await this.prefsReady;
     this.loading = true;
     this.errMsg = '';
     try {
@@ -317,6 +432,59 @@ export struct PlayerView {
     }
   }
 
+  /** 发表评论（parent_id 为空）或回复（带 parent_id），字数上限 1000 与网页端一致 */
+  private async sendComment(): Promise<void> {
+    const text = this.cmText.trim();
+    if (!Api.isLogin()) {
+      this.cmErr = '登录后才能发表评论';
+      promptAction.showToast({ message: '登录后才能发表评论' });
+      return;
+    }
+    if (text.length === 0) {
+      this.cmErr = '请输入评论内容';
+      return;
+    }
+    if (text.length > 1000) {
+      this.cmErr = '评论不能超过 1000 个字符';
+      return;
+    }
+    if (this.cmSending) {
+      return;
+    }
+    this.cmSending = true;
+    this.cmErr = '';
+    try {
+      if (this.cmReplyId > 0) {
+        await Api.postComment(this.videoId, text, this.cmReplyId);
+        // 回复成功后重拉第一页，楼中楼才会带上新回复
+        await this.loadComments(1);
+      } else {
+        const item = await Api.postComment(this.videoId, text, 0);
+        if (item !== undefined && item !== null) {
+          // 后端 POST 的返回体不带作者信息，本地补上，否则刚发的评论会显示“匿名”
+          if ((item.user_nickname ?? '').length === 0 && this.user !== null) {
+            item.user_nickname = this.user.nickname;
+            item.user_avatar_url = this.user.avatar_url;
+          }
+          if ((item.content ?? '').length === 0) {
+            item.content = text;
+          }
+          this.comments = [item].concat(this.comments);
+          this.commentTotal = this.commentTotal + 1;
+        } else {
+          await this.loadComments(1);
+        }
+      }
+      this.cmText = '';
+      this.cmReplyId = 0;
+      this.cmReplyName = '';
+      promptAction.showToast({ message: '评论已发布' });
+    } catch (e) {
+      this.cmErr = (e as ApiError).message;
+    }
+    this.cmSending = false;
+  }
+
   // ---------- 播放 ----------
   private playCurrent(): void {
     if (this.currentIndex >= this.sections.length) {
@@ -332,6 +500,7 @@ export struct PlayerView {
     if (this.starting) {
       return;
     }
+    this.cancelSwipe();
     this.starting = true;
     this.loading = true;
     this.errMsg = '';
@@ -400,6 +569,8 @@ export struct PlayerView {
           } catch (e) {
             // 恢复倍速失败时忽略
           }
+          this.rateEst = this.speed > 0 ? this.speed : 1;
+          this.lastVPos = -1;
           if (this.startAt > 5) {
             p.seek(Math.floor(this.startAt * 1000), media.SeekMode.SEEK_CLOSEST);
           }
@@ -413,8 +584,18 @@ export struct PlayerView {
             }, 1200);
           }
         } else if (state === 'playing') {
+          // 暂停期间外推是停摆的，恢复时重新锚定，否则这段“时间差”会被当成跳了一大段
+          if (!this.playing) {
+            this.baseTs = Date.now();
+            this.lastVPos = -1;
+          }
           this.playing = true;
         } else if (state === 'paused') {
+          // 定格在暂停那一刻的位置，别等到下次 timeUpdate 才对齐
+          if (this.playing) {
+            this.basePos = this.smoothTime();
+            this.baseTs = Date.now();
+          }
           this.playing = false;
         } else if (state === 'completed') {
           this.playing = false;
@@ -424,10 +605,36 @@ export struct PlayerView {
         }
       });
       p.on('timeUpdate', (time: number) => {
-        this.basePos = time / 1000;
-        this.baseTs = Date.now();
-        if (!this.dragging) {
-          this.curTime = this.basePos;
+        const vPos = time / 1000;
+        const nowTs = Date.now();
+        // 1) 用相邻两次回调观测播放器的真实推进速率（覆盖“设了倍速但其实没生效/被片源忽略”的情况）
+        if (this.lastVPos >= 0) {
+          const dTs = (nowTs - this.lastVTs) / 1000;
+          const dPos = vPos - this.lastVPos;
+          if (dTs > 0.06 && dPos >= 0 && dPos < dTs * 8) {
+            const inst = dPos / dTs;
+            // 只采信接近设定倍速的观测，避免 seek / 卡顿把估计带偏
+            const near = Math.max(0.45, this.speed * 0.6);
+            if (Math.abs(inst - this.speed) <= near) {
+              this.rateEst = this.rateEst + (inst - this.rateEst) * 0.5;
+            }
+          }
+        }
+        this.lastVPos = vPos;
+        this.lastVTs = nowTs;
+        // 2) 软对齐：差值小就只修正一部分，让画面连续，不产生一次性跳变
+        const est = this.smoothTime();
+        const diff = vPos - est;
+        if (Math.abs(diff) > 0.6) {
+          this.basePos = vPos;
+        } else {
+          this.basePos = vPos - diff * 0.55;
+        }
+        this.baseTs = nowTs;
+        // 刚 seek 完的几百毫秒内，timeUpdate 可能还是旧位置，别把进度回写回去
+        const holding = this.seekHoldUntil > 0 && nowTs < this.seekHoldUntil;
+        if (!this.dragging && !holding) {
+          this.curTime = vPos;
         }
       });
       p.on('durationUpdate', (d: number) => {
@@ -489,13 +696,31 @@ export struct PlayerView {
       return;
     }
     // 先切状态，图标立即响应
-    this.playing = !this.playing;
     if (this.playing) {
-      p.play();
-    } else {
+      // 暂停前把外推位置定格，恢复时重新锚定，避免暂停时长被当成“跳了一大段”
+      this.basePos = this.smoothTime();
+      this.baseTs = Date.now();
+      this.playing = false;
       p.pause();
+    } else {
+      this.baseTs = Date.now();
+      this.lastVPos = -1;
+      this.playing = true;
+      p.play();
     }
     this.showControls();
+  }
+
+  /** 全屏顶栏“正在播第几集”：优先后端给的章节标题（形如“第03集”），没有才用序号兜底 */
+  private curEpLabel(): string {
+    if (this.sections.length === 0 || this.currentIndex < 0 || this.currentIndex >= this.sections.length) {
+      return '';
+    }
+    const t = this.sections[this.currentIndex].title;
+    if (t !== undefined && t !== null && t.length > 0) {
+      return '· ' + t;
+    }
+    return '· 第' + (this.currentIndex + 1).toString() + '集';
   }
 
   private seekTo(seconds: number): void {
@@ -504,6 +729,7 @@ export struct PlayerView {
       p.seek(Math.floor(seconds * 1000), media.SeekMode.SEEK_CLOSEST);
       this.basePos = seconds;
       this.baseTs = Date.now();
+      this.lastVPos = -1;
       this.curTime = seconds;
     }
   }
@@ -514,10 +740,170 @@ export struct PlayerView {
     }
   }
 
+  // ---------- 左右滑动快进快退 ----------
+
+  /** 横向滑满一屏对应的秒数，按片长自适应（短番 60s 起，长片封顶 180s） */
+  private swipeFullSec(): number {
+    let d = this.duration * SWIPE_FULL_RATIO;
+    if (d < SWIPE_FULL_MIN) {
+      d = SWIPE_FULL_MIN;
+    }
+    if (d > SWIPE_FULL_MAX) {
+      d = SWIPE_FULL_MAX;
+    }
+    return d;
+  }
+
+  /** 只有正常播放、未锁屏、没有面板遮挡时才允许滑动快进快退 */
+  private canSwipeSeek(): boolean {
+    if (this.useWeb || this.needLogin || this.errMsg.length > 0) {
+      return false;
+    }
+    if (this.player === null || this.duration < 5) {
+      return false;
+    }
+    if (this.fullscreen && this.locked) {
+      return false;
+    }
+    if (this.panel.length > 0 || this.showDmSend || this.showEpisodes || this.showSpeed ||
+      this.showSource || this.showFav || this.showSkip) {
+      return false;
+    }
+    return true;
+  }
+
+  private swipePercent(sec: number): string {
+    if (this.duration <= 0) {
+      return '0%';
+    }
+    let r = sec / this.duration * 100;
+    if (r < 0) {
+      r = 0;
+    }
+    if (r > 100) {
+      r = 100;
+    }
+    return r.toFixed(2) + '%';
+  }
+
+  private onSwipeStart(): void {
+    this.swipeActive = false;
+    if (this.touchSlider) {
+      return;
+    }
+    // 竖屏控制条上的进度条区域不响应（手指落在进度条上是要拖进度）
+    if (!this.fullscreen && this.controlsVisible && this.downY > this.swipeH - 46) {
+      return;
+    }
+    if (!this.canSwipeSeek()) {
+      return;
+    }
+    this.swipeActive = true;
+    this.swipeBase = this.curTime;
+    this.swipeBoost = 1;
+    this.seekTarget = this.curTime;
+    this.seekDelta = 0;
+    this.seekDir = 1;
+    this.swipeSeekAt = 0;
+    this.seekHint = false;
+    if (this.seekHintTimer >= 0) {
+      clearTimeout(this.seekHintTimer);
+      this.seekHintTimer = -1;
+    }
+    // 拖动期间不让 timeUpdate 把进度写回去
+    this.dragging = true;
+  }
+
+  private onSwipeUpdate(ev: GestureEvent): void {
+    if (!this.swipeActive) {
+      return;
+    }
+    const w = this.swipeW > 1 ? this.swipeW : 360;
+    const dx = ev.offsetX;
+    // 手速越快，同样的位移换算的时间越多（1.0 ~ 2.5 倍），倍率只增不减，避免手指停住时目标位置往回跳
+    const boost = Math.min(1 + Math.abs(ev.velocityX) / 1600, SWIPE_BOOST_MAX);
+    if (boost > this.swipeBoost) {
+      this.swipeBoost = boost;
+    }
+    if (Math.abs(dx) < 6) {
+      return;
+    }
+    let target = this.swipeBase + (dx / w) * this.swipeFullSec() * this.swipeBoost;
+    if (target < 0) {
+      target = 0;
+    }
+    if (target > this.duration) {
+      target = this.duration;
+    }
+    this.seekDir = dx > 0 ? 1 : -1;
+    this.seekTarget = target;
+    this.seekDelta = target - this.swipeBase;
+    this.seekHint = true;
+    const now = Date.now();
+    if (now - this.swipeSeekAt >= SWIPE_SEEK_GAP) {
+      this.swipeSeekAt = now;
+      this.applySwipeSeek(target, false);
+    }
+  }
+
+  /** 拖动中的 seek 用 PREV_SYNC（快），松手时用 CLOSEST（准） */
+  private applySwipeSeek(sec: number, exact: boolean): void {
+    const p = this.player;
+    if (p === null) {
+      return;
+    }
+    try {
+      p.seek(Math.floor(sec * 1000), exact ? media.SeekMode.SEEK_CLOSEST : media.SeekMode.SEEK_PREV_SYNC);
+    } catch (e) {
+      // 个别片源 seek 失败时忽略，至少保证进度提示还在
+    }
+    this.basePos = sec;
+    this.baseTs = Date.now();
+    this.lastVPos = -1;
+    this.curTime = sec;
+    if (exact) {
+      // 松手后等 seek 真正落地，期间不让旧位置的 timeUpdate 覆盖界面
+      this.seekHoldUntil = Date.now() + 1200;
+    }
+  }
+
+  private onSwipeEnd(): void {
+    if (!this.swipeActive) {
+      return;
+    }
+    this.swipeActive = false;
+    this.dragging = false;
+    // 位移太小当作误触，跳回原位
+    const finalSec = Math.abs(this.seekDelta) >= 1 ? this.seekTarget : this.swipeBase;
+    if (this.seekHint || Math.abs(this.seekDelta) >= 1) {
+      this.applySwipeSeek(finalSec, true);
+      this.showControls();
+    }
+    if (this.seekHintTimer >= 0) {
+      clearTimeout(this.seekHintTimer);
+    }
+    this.seekHintTimer = setTimeout(() => {
+      this.seekHint = false;
+      this.seekHintTimer = -1;
+    }, 420);
+  }
+
+  /** 锁屏、切集、开面板、进出全屏时立刻收掉滑动手势状态 */
+  private cancelSwipe(): void {
+    this.swipeActive = false;
+    this.dragging = false;
+    this.seekHint = false;
+    if (this.seekHintTimer >= 0) {
+      clearTimeout(this.seekHintTimer);
+      this.seekHintTimer = -1;
+    }
+  }
+
   private switchEpisode(index: number): void {
     if (index < 0 || index >= this.sections.length) {
       return;
     }
+    this.cancelSwipe();
     this.report();
     this.currentIndex = index;
     this.startAt = 0;
@@ -550,6 +936,9 @@ export struct PlayerView {
   }
 
   private setSpeed(v: number): void {
+    // 先把当前时间锚定在旧速率上，再切速率，否则换档瞬间弹幕会整屏跳一下
+    this.basePos = this.smoothTime();
+    this.baseTs = Date.now();
     const p = this.player;
     if (p !== null) {
       try {
@@ -559,6 +948,8 @@ export struct PlayerView {
       }
     }
     this.speed = v;
+    this.rateEst = v;
+    this.lastVPos = -1;
     this.panel = '';
     this.showSpeed = false;
     this.showControls();
@@ -577,6 +968,7 @@ export struct PlayerView {
   }
 
   private enterLock(): void {
+    this.cancelSwipe();
     this.locked = true;
     this.panel = '';
     this.showDmSend = false;
@@ -627,10 +1019,12 @@ export struct PlayerView {
 
   // ---------- 全屏 ----------
   private async enterLandscape(): Promise<void> {
+    this.cancelSwipe();
     this.panel = '';
     this.locked = false;
     this.layoutVideoBox();
     this.fullscreen = true;
+    this.needSizeCheck = true;
     try {
       const win = await window.getLastWindow(getContext(this));
       await win.setPreferredOrientation(window.Orientation.LANDSCAPE);
@@ -665,10 +1059,12 @@ export struct PlayerView {
     if (!this.fullscreen) {
       return;
     }
+    this.cancelSwipe();
     this.panel = '';
     this.showDmSend = false;
     this.locked = false;
     this.fullscreen = false;
+    this.needSizeCheck = true;
     try {
       const win = await window.getLastWindow(getContext(this));
       await win.setPreferredOrientation(window.Orientation.PORTRAIT);
@@ -700,21 +1096,297 @@ export struct PlayerView {
   }
 
   // ---------- 弹幕 ----------
-  private async loadDanmaku(sectionId: number): Promise<void> {
+  private clearDmBuffers(): void {
     this.dmAll = [];
     this.dmActive = [];
     this.dmCursor = 0;
-    this.laneFree = [];
+    this.laneFreeS = [];
+    this.laneFreeT = [];
+    this.laneFreeB = [];
+    this.dmRR = 0;
+  }
+
+  private applyDm(items: DanmakuItem[]): void {
+    for (let i = 0; i < items.length; i++) {
+      items[i].color = this.normalizeColor(items[i].color);
+    }
+    this.dmAll = items.sort((a: DanmakuItem, b: DanmakuItem) => a.time_point - b.time_point);
+  }
+
+  private async loadDanmaku(sectionId: number): Promise<void> {
+    this.clearDmBuffers();
+    const src = this.dmSrc;
+    if (src === 'bili') {
+      const ok = await this.loadBiliDm();
+      if (ok) {
+        return;
+      }
+    } else if (src === 'ddp') {
+      const ok = await this.loadDdpDm();
+      if (ok) {
+        return;
+      }
+    }
     try {
       const res = await Api.danmaku(sectionId);
-      const items = res.items ?? [];
-      for (let i = 0; i < items.length; i++) {
-        items[i].color = this.normalizeColor(items[i].color);
-      }
-      this.dmAll = items.sort((a: DanmakuItem, b: DanmakuItem) => a.time_point - b.time_point);
+      this.applyDm(res.items ?? []);
     } catch (e) {
       this.dmAll = [];
     }
+  }
+
+  /** 本站第 index 集 ↔ B 站第几集（0 基） */
+  private biliEpIndex(index: number): number {
+    const n = index + this.biliOffset;
+    if (n < 0 || n >= this.biliCids.length) {
+      return -1;
+    }
+    return n;
+  }
+
+  private async loadBiliDm(): Promise<boolean> {
+    if (this.biliCids.length === 0) {
+      this.dmSrcNote = '还没绑定 B 站番剧，点下面「搜索 B 站番剧」';
+      return false;
+    }
+    const ep = this.biliEpIndex(this.currentIndex);
+    if (ep < 0) {
+      this.dmSrcNote = '这一集超出 B 站集数，可在弹幕换源里改对应集';
+      return false;
+    }
+    this.dmSrcBusy = true;
+    try {
+      const items = await ExternalDanmaku.biliDanmaku(this.biliCids[ep]);
+      if (items.length === 0) {
+        this.dmSrcNote = 'B 站第 ' + (ep + 1) + ' 集没有弹幕，先用本站';
+        this.dmSrcBusy = false;
+        return false;
+      }
+      this.applyDm(items);
+      this.dmSrcNote = '哔哩哔哩 第 ' + (ep + 1) + ' 集 · ' + items.length + ' 条';
+      console.info('CYC-DM bili ok cid=' + this.biliCids[ep] + ' ep=' + (ep + 1) + ' count=' + items.length);
+      this.dmSrcBusy = false;
+      return true;
+    } catch (e) {
+      this.dmSrcNote = 'B 站弹幕拉取失败，已用本站';
+      console.info('CYC-DM bili fail: ' + (e as Error).message);
+      this.dmSrcBusy = false;
+      return false;
+    }
+  }
+
+  private async loadDdpDm(): Promise<boolean> {
+    if (!this.ddpReady) {
+      this.dmSrcNote = '还没填弹弹play AppId，去设置里配置';
+      return false;
+    }
+    const epNo = this.currentIndex + 1;
+    const key = this.videoId + '_' + epNo;
+    this.dmSrcBusy = true;
+    try {
+      let epi = this.ddpEpiCache.get(key) ?? 0;
+      if (epi === 0) {
+        const title = this.searchableTitle();
+        epi = await ExternalDanmaku.ddpSearch(title, epNo, this.ddpAppId, this.ddpSecret);
+        if (epi === 0) {
+          const base = ExternalDanmaku.baseTitle(this.searchableTitle());
+          if (base.length > 0 && base !== title) {
+            epi = await ExternalDanmaku.ddpSearch(base, epNo, this.ddpAppId, this.ddpSecret);
+          }
+        }
+        if (epi > 0) {
+          this.ddpEpiCache.set(key, epi);
+        }
+      }
+      if (epi === 0) {
+        this.dmSrcNote = '弹弹play 没匹配到第 ' + epNo + ' 集，已用本站';
+        this.dmSrcBusy = false;
+        return false;
+      }
+      const items = await ExternalDanmaku.ddpComments(epi, this.ddpAppId, this.ddpSecret);
+      if (items.length === 0) {
+        this.dmSrcNote = '弹弹play 第 ' + epNo + ' 集没有弹幕，先用本站';
+        this.dmSrcBusy = false;
+        return false;
+      }
+      this.applyDm(items);
+      this.dmSrcNote = '弹弹play 第 ' + epNo + ' 集 · ' + items.length + ' 条';
+      console.info('CYC-DM ddp ok episodeId=' + epi + ' ep=' + epNo + ' count=' + items.length);
+      this.dmSrcBusy = false;
+      return true;
+    } catch (e) {
+      this.dmSrcNote = '弹弹play 拉取失败（' + (e as Error).message + '），已用本站';
+      console.info('CYC-DM ddp fail: ' + (e as Error).message);
+      this.dmSrcBusy = false;
+      return false;
+    }
+  }
+
+  private searchableTitle(): string {
+    const d = this.detail;
+    if (d === null) {
+      return '';
+    }
+    const t = (d.title ?? '').trim();
+    if (t.length > 0) {
+      return t;
+    }
+    return (d.subtitle ?? '').trim();
+  }
+
+  /** 换源后重拉当前集的弹幕 */
+  private async reloadDmNow(): Promise<void> {
+    if (this.currentIndex >= this.sections.length) {
+      return;
+    }
+    await this.loadDanmaku(this.sections[this.currentIndex].id);
+    const n = this.dmAll.length;
+    promptAction.showToast({
+      message: n > 0 ? ('弹幕已切换 · ' + n + ' 条') : '这个源暂时没有弹幕'
+    });
+  }
+
+  /** 选 B 站番剧：拉全部 cid 并落盘 */
+  private async bindBili(season: BiliSeason): Promise<void> {
+    this.dmSrcBusy = true;
+    try {
+      const detail = await ExternalDanmaku.biliSeason(season.seasonId);
+      if (detail === null) {
+        promptAction.showToast({ message: '这个番剧没有可用的剧集' });
+        this.dmSrcBusy = false;
+        return;
+      }
+      await this.applyBiliDetail(detail.title.length > 0 ? detail.title : season.title, detail.episodes);
+    } catch (e) {
+      promptAction.showToast({ message: 'B 站剧集拉取失败' });
+    }
+    this.dmSrcBusy = false;
+  }
+
+  /** 粘贴 B 站链接（ss 季 / ep 单集）绑定 */
+  private async bindBiliLink(): Promise<void> {
+    const raw = this.biliLink.trim();
+    if (raw.length === 0) {
+      promptAction.showToast({ message: '先粘贴 B 站番剧链接' });
+      return;
+    }
+    const epM = raw.match(new RegExp('ep(\\d+)'));
+    const ssM = raw.match(new RegExp('ss(\\d+)'));
+    const sidM = raw.match(new RegExp('season_id=(\\d+)'));
+    this.dmSrcBusy = true;
+    try {
+      let detail: BiliSeasonDetail | null = null;
+      if (epM !== null) {
+        detail = await ExternalDanmaku.biliSeasonByEp(Number(epM[1]));
+      } else if (ssM !== null) {
+        detail = await ExternalDanmaku.biliSeason(Number(ssM[1]));
+      } else if (sidM !== null) {
+        detail = await ExternalDanmaku.biliSeason(Number(sidM[1]));
+      }
+      if (detail === null) {
+        promptAction.showToast({ message: '没认出链接，支持 ss / ep / season_id' });
+        this.dmSrcBusy = false;
+        return;
+      }
+      this.biliLink = '';
+      await this.applyBiliDetail(detail.title, detail.episodes);
+    } catch (e) {
+      promptAction.showToast({ message: '链接解析失败' });
+    }
+    this.dmSrcBusy = false;
+  }
+
+  private async applyBiliDetail(title: string, episodes: BiliEpisode[]): Promise<void> {
+    const cids: number[] = [];
+    for (let i = 0; i < episodes.length; i++) {
+      cids.push(episodes[i].cid);
+    }
+    this.biliCids = cids;
+    this.biliBoundTitle = title;
+    this.biliOffset = 0;
+    this.biliCands = [];
+    const store: BiliMapStore = {
+      sid: 0,
+      title: title,
+      cids: cids,
+      off: 0
+    };
+    Api.saveLocal(this.biliMapKey(), JSON.stringify(store));
+    this.dmSrc = 'bili';
+    Api.saveLocal('dm_source', 'bili');
+    await this.reloadDmNow();
+  }
+
+  /** 自动匹配：先全名，再退回去掉「第X季/Part」的名字 */
+  private async autoMatchBili(): Promise<void> {
+    const full = this.searchableTitle();
+    if (full.length === 0) {
+      return;
+    }
+    this.dmSrcBusy = true;
+    this.biliCands = [];
+    try {
+      let list = await ExternalDanmaku.biliSearch(full);
+      if (list.length === 0) {
+        const base = ExternalDanmaku.baseTitle(full);
+        if (base.length > 0 && base !== full) {
+          list = await ExternalDanmaku.biliSearch(base);
+        }
+      }
+      this.biliCands = list;
+      console.info('CYC-DM bili search "' + full + '" → ' + list.length + ' 部');
+      if (list.length === 0) {
+        promptAction.showToast({ message: 'B 站没搜到这部番（可能已下架）' });
+      }
+    } catch (e) {
+      console.info('CYC-DM bili search fail: ' + (e as Error).message);
+      promptAction.showToast({ message: 'B 站搜索失败，检查网络' });
+    }
+    this.dmSrcBusy = false;
+  }
+
+  private useDmSource(kind: string): void {
+    this.dmSrc = kind;
+    // 换源后清掉上一个源留下的结果/报错，避免 A 源的失败提示挂在 B 源下面
+    this.dmSrcNote = '';
+    Api.saveLocal('dm_source', kind);
+    if (kind === 'self') {
+      this.biliCands = [];
+      this.reloadDmNow();
+      return;
+    }
+    if (kind === 'bili') {
+      if (this.biliCids.length > 0) {
+        this.reloadDmNow();
+      } else {
+        this.autoMatchBili();
+      }
+      return;
+    }
+    if (kind === 'ddp') {
+      if (this.ddpReady) {
+        this.reloadDmNow();
+      } else {
+        promptAction.showToast({ message: '先在设置里填弹弹play AppId/Secret' });
+      }
+    }
+  }
+
+  /** 手动微调「本站第几集 = B 站第几集」 */
+  private nudgeBiliOffset(delta: number): void {
+    const next = this.biliOffset + delta;
+    if (next + this.currentIndex < 0 || next + this.currentIndex >= this.biliCids.length) {
+      return;
+    }
+    this.biliOffset = next;
+    const store: BiliMapStore = {
+      sid: 0,
+      title: this.biliBoundTitle,
+      cids: this.biliCids,
+      off: next
+    };
+    Api.saveLocal(this.biliMapKey(), JSON.stringify(store));
+    this.reloadDmNow();
   }
 
   private normalizeColor(raw: Object | undefined): number {
@@ -740,12 +1412,44 @@ export struct PlayerView {
   private smoothTime(): number {
     let t = this.basePos;
     if (this.playing) {
-      t = t + (Date.now() - this.baseTs) / 1000;
+      // 关键：按“实际推进速率”外推，而不是恒定 1x。
+      // 旧写法在 2 倍速下每秒只推进 1 秒，只能靠 timeUpdate 回调一次性追平，
+      // 于是弹幕表现成“几乎不动 → 猛跳一下”的锯齿，观感就是一卡一卡。
+      t = t + (Date.now() - this.baseTs) / 1000 * this.rateEst;
     }
     if (this.duration > 0 && t > this.duration) {
       t = this.duration;
     }
     return t;
+  }
+
+  /** 弹幕专用时钟：按帧步长积分，JS 定时器偶尔卡顿时不会一次性“补跳”，观感始终匀速 */
+  private dmTime(): number {
+    const ts = Date.now();
+    const target = this.smoothTime();
+    if (this.dmClockTs === 0) {
+      this.dmClock = target;
+      this.dmClockTs = ts;
+      return target;
+    }
+    let dt = (ts - this.dmClockTs) / 1000;
+    this.dmClockTs = ts;
+    if (dt < 0) {
+      dt = 0;
+    }
+    if (dt > 0.05) {
+      // 单帧最多推进 50ms，剩下的缺口交给下面的缓慢追平，避免画面猛跳
+      dt = 0.05;
+    }
+    this.dmClock = this.dmClock + dt * (this.playing ? this.rateEst : 0);
+    const drift = target - this.dmClock;
+    if (Math.abs(drift) > 0.4) {
+      // seek / 暂停恢复 / 切集：直接对齐，别慢慢追
+      this.dmClock = target;
+    } else {
+      this.dmClock = this.dmClock + drift * 0.15;
+    }
+    return this.dmClock;
   }
 
   private dmFontVp(): number {
@@ -765,17 +1469,33 @@ export struct PlayerView {
     return 1.0;
   }
 
+  /** 接口 mode 归一：top / bottom / 其它（normal）→ 1 / 2 / 0，对齐官网页端 Vr() */
+  private dmModeOf(item: DanmakuItem): number {
+    const mode = (item.mode ?? 'normal').toString().toLowerCase();
+    if (mode.indexOf('top') >= 0) {
+      return 1;
+    }
+    if (mode.indexOf('bottom') >= 0) {
+      return 2;
+    }
+    if (mode === '1') {
+      return 1;
+    }
+    if (mode === '2') {
+      return 2;
+    }
+    return 0;
+  }
+
   private blocked(item: DanmakuItem): boolean {
-    const mode = (item.mode ?? 'normal').toLowerCase();
-    const isTop = mode.indexOf('top') >= 0;
-    const isBottom = mode.indexOf('bottom') >= 0;
-    if (isTop && this.blkTop) {
+    const mode = this.dmModeOf(item);
+    if (mode === 1 && this.blkTop) {
       return true;
     }
-    if (isBottom && this.blkBottom) {
+    if (mode === 2 && this.blkBottom) {
       return true;
     }
-    if (!isTop && !isBottom && this.blkScroll) {
+    if (mode === 0 && this.blkScroll) {
       return true;
     }
     if (this.blkColor) {
@@ -787,35 +1507,78 @@ export struct PlayerView {
     return false;
   }
 
+  /** 一条弹幕穿过整屏所需的视频秒数：同步视频速度时固定，否则随倍速缩放 */
+  private dmRestTime(): number {
+    const rate = this.speed > 0 ? this.speed : 1;
+    return this.dmSync ? this.dmSpeedSec : this.dmSpeedSec * rate;
+  }
+
+  private prepareLanes(lanes: number): void {
+    if (this.laneFreeS.length === lanes) {
+      return;
+    }
+    this.laneFreeS = [];
+    this.laneFreeT = [];
+    this.laneFreeB = [];
+    for (let i = 0; i < lanes; i++) {
+      this.laneFreeS.push(0);
+      this.laneFreeT.push(0);
+      this.laneFreeB.push(0);
+    }
+  }
+
   private spawn(item: DanmakuItem, now: number, laneH: number, lanes: number): void {
-    if (item.content.length === 0) {
+    const text = item.content;
+    if (text === undefined || text === null || text.length === 0) {
       return;
     }
     if (this.blocked(item)) {
       return;
     }
-    const text = item.content;
+    const mode = this.dmModeOf(item);
     const w = this.canvasCtx.measureText(text).width;
-    if (this.laneFree.length !== lanes) {
-      this.laneFree = [];
-      for (let i = 0; i < lanes; i++) {
-        this.laneFree.push(0);
-      }
-    }
+    const rest = Math.max(0.4, this.dmRestTime());
+    const speed = (this.cw + w) / rest;
+    const lockSec = this.dmSync ? DM_LOCK_TIME : DM_LOCK_TIME * Math.max(1, this.speed);
+    this.prepareLanes(lanes);
     let lane = -1;
-    for (let i = 0; i < lanes; i++) {
-      if (this.laneFree[i] <= now) {
-        lane = i;
-        break;
+    if (mode === 0) {
+      for (let i = 0; i < lanes; i++) {
+        if (this.laneFreeS[i] <= now) {
+          lane = i;
+          break;
+        }
       }
+      if (lane < 0) {
+        if (this.dmAnti) {
+          return;
+        }
+        lane = this.dmRR % lanes;
+      }
+      this.dmRR = this.dmRR + 1;
+      // 尾巴完全进入画面（再多留半个行高的空档）后同轨道才可复用
+      this.laneFreeS[lane] = now + (w + laneH * 0.6) / speed;
+    } else {
+      const arr: number[] = mode === 1 ? this.laneFreeT : this.laneFreeB;
+      if (this.dmAnti) {
+        for (let i = 0; i < lanes; i++) {
+          if (arr[i] <= now) {
+            lane = i;
+            break;
+          }
+        }
+        if (lane < 0) {
+          return;
+        }
+      } else {
+        lane = this.dmRR % lanes;
+        this.dmRR = this.dmRR + 1;
+      }
+      arr[lane] = now + lockSec;
     }
-    if (lane < 0) {
+    if (this.dmActive.length > lanes * 4) {
       return;
     }
-    if (this.dmActive.length > lanes * 2) {
-      return;
-    }
-    this.laneFree[lane] = now + 4.2;
     const rgb = item.color > 0 ? item.color : 16777215;
     const r = Math.floor(rgb / 65536) % 256;
     const g = Math.floor(rgb / 256) % 256;
@@ -826,7 +1589,9 @@ export struct PlayerView {
       start: now,
       lane: lane,
       width: w,
-      speed: (this.cw + w) / 8
+      speed: speed,
+      mode: mode,
+      dur: lockSec
     } as ActiveDm);
   }
 
@@ -858,27 +1623,39 @@ export struct PlayerView {
     if (!this.canvasReady) {
       return;
     }
-    this.ensureCanvasSize();
+    // display.getDefaultDisplaySync() 是跨进程调用，每帧都问会拖慢绘制（高倍速下尤其明显），
+    // 改成进全屏/首帧时立刻查，其余每 ~0.25s 复核一次
+    this.dmTick = this.dmTick + 1;
+    if (this.needSizeCheck || this.dmTick % 15 === 0) {
+      this.needSizeCheck = false;
+      this.ensureCanvasSize();
+    }
     const ctx = this.canvasCtx;
     ctx.clearRect(0, 0, this.cw, this.ch);
     if (this.useWeb) {
       return;
     }
-    const now = this.smoothTime();
+    const now = this.dmTime();
     if (this.dmCursor > 0 && this.dmCursor <= this.dmAll.length &&
       this.dmAll[this.dmCursor - 1].time_point > now + 2) {
       this.dmCursor = 0;
       this.dmActive = [];
-      this.laneFree = [];
+      this.laneFreeS = [];
+      this.laneFreeT = [];
+      this.laneFreeB = [];
     }
     const fontVp = this.dmFontVp();
     const laneH = fontVp + 8;
-    const lanes = Math.max(1, Math.floor((this.ch * this.areaRatio()) / laneH));
-    ctx.font = Math.round(vp2px(fontVp)).toString() + 'px sans-serif';
+    const areaH = this.ch * this.areaRatio();
+    const lanes = Math.max(1, Math.floor(areaH / laneH));
+    const px = Math.max(8, Math.round(vp2px(fontVp)));
+    // B 站观感：半粗黑体 + 四向 1px 黑色描边（对齐 artplayer-plugin-danmuku 的 cssText）
+    ctx.font = 'bold ' + px.toString() + 'px sans-serif';
     ctx.textBaseline = 'top';
-    if (this.danmakuOn) {
-      ctx.globalAlpha = this.dmOpacity;
-    }
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.min(3, Math.max(1, Math.round(px * 0.055)));
+    ctx.strokeStyle = 'rgba(0,0,0,0.9)';
+    ctx.globalAlpha = this.danmakuOn ? this.dmOpacity : 0;
     if (this.localDm !== null) {
       this.spawn(this.localDm, now, laneH, lanes);
       this.localDm = null;
@@ -891,13 +1668,28 @@ export struct PlayerView {
     const next: ActiveDm[] = [];
     for (let i = 0; i < this.dmActive.length; i++) {
       const d = this.dmActive[i];
-      const x = this.cw - (now - d.start) * d.speed;
-      if (x + d.width < 0) {
-        continue;
+      const age = now - d.start;
+      let x = 0;
+      let y = 0;
+      if (d.mode === 0) {
+        x = this.cw - age * d.speed;
+        if (x + d.width < 0) {
+          continue;
+        }
+        y = d.lane * laneH + 4;
+      } else {
+        if (age > d.dur) {
+          continue;
+        }
+        x = (this.cw - d.width) / 2;
+        y = d.mode === 1 ? (d.lane * laneH + 4) : (areaH - (d.lane + 1) * laneH + 4);
+        if (y < 0) {
+          y = 0;
+        }
       }
-      const y = d.lane * laneH + 4;
       if (this.danmakuOn) {
         ctx.fillStyle = d.color;
+        ctx.strokeText(d.text, x, y);
         ctx.fillText(d.text, x, y);
       }
       next.push(d);
@@ -922,20 +1714,20 @@ export struct PlayerView {
     const body: DanmakuBody = {
       section_id: this.sections[this.currentIndex].id,
       content: text,
-      time_point: Math.floor(this.smoothTime()),
+      time_point: Math.round(Math.max(0, this.smoothTime()) * 10) / 10,
       color: this.dmColor,
-      mode: 'normal'
+      mode: this.dmMode === 1 ? 'top' : (this.dmMode === 2 ? 'bottom' : 'normal')
     };
     try {
       await Api.sendDanmaku(body);
-      // 本地立即显示（带颜色），不用等重新拉取
+      // 本地立即显示（带颜色与模式），不用等重新拉取
       const local: DanmakuItem = {
         id: Date.now() * -1,
         user_id: 0,
         content: text,
         time_point: body.time_point,
         color: body.color,
-        mode: 'normal'
+        mode: body.mode
       };
       this.localDm = local;
       this.dmText = '';
@@ -949,12 +1741,17 @@ export struct PlayerView {
 
   // ---------- 上报 ----------
   private startTick(): void {
-    // 16ms ≈ 60fps：弹幕位移用墙钟计算，帧率只影响采样密度
+    // 16ms ≈ 60fps：弹幕位移按速率外推，帧率只影响采样密度
+    let n = 0;
     this.tickTimer = setInterval(() => {
       this.drawDanmaku();
-      this.maybeAutoNext();
-      this.maybeReport();
-      this.updateClock();
+      // 非绘制类逻辑降频到 ~0.5s，避免每帧都去动 @State 拖累绘制节奏
+      n = n + 1;
+      if (n % 30 === 0) {
+        this.maybeAutoNext();
+        this.maybeReport();
+        this.updateClock();
+      }
     }, 16);
   }
 
@@ -1018,6 +1815,48 @@ export struct PlayerView {
       return '看过';
     }
     return '追番';
+  }
+
+  private dmSrcLabel(): string {
+    if (this.dmSrc === 'bili') {
+      return 'B站弹幕';
+    }
+    if (this.dmSrc === 'ddp') {
+      return '弹弹play';
+    }
+    return '弹幕换源';
+  }
+
+  /** 弹幕设置面板顶部的一行来源说明 */
+  private dmSourceLine(): string {
+    if (this.dmSrc === 'self') {
+      return '本站弹幕';
+    }
+    if (this.dmSrcNote.length > 0) {
+      return this.dmSrcNote;
+    }
+    return this.dmSrcLabel();
+  }
+
+  /** 面板里显示的「B 站第几集」（1 基，越界时夹住） */
+  private biliEpShow(): number {
+    const n = this.currentIndex + this.biliOffset + 1;
+    if (n < 1) {
+      return 1;
+    }
+    if (this.biliCids.length > 0 && n > this.biliCids.length) {
+      return this.biliCids.length;
+    }
+    return n;
+  }
+
+  private activeSourceName(): string {
+    for (let i = 0; i < this.sources.length; i++) {
+      if (this.sources[i].code === this.activeSource) {
+        return this.sources[i].title;
+      }
+    }
+    return '默认';
   }
 
   private async toggleFavorite(): Promise<void> {
@@ -1135,15 +1974,18 @@ export struct PlayerView {
   }
 
   private closePanels(): void {
+    this.cancelSwipe();
     this.panel = '';
     this.showEpisodes = false;
     this.showSpeed = false;
     this.showSource = false;
+    this.showDmSrc = false;
     this.showDmSend = false;
     this.showSkip = false;
   }
 
   private openPanel(name: string): void {
+    this.cancelSwipe();
     this.panel = name;
     this.showControls();
   }
@@ -1152,13 +1994,27 @@ export struct PlayerView {
     this.dmOpacity = 0.78;
     this.dmScale = 0.4;
     this.dmArea = 0;
+    this.dmSpeedSec = 5;
+    this.dmSync = true;
+    this.dmAnti = true;
     this.blkBottom = false;
     this.blkTop = false;
     this.blkScroll = false;
     this.blkColor = false;
+    this.dmActive = [];
+    this.laneFreeS = [];
+    this.laneFreeT = [];
+    this.laneFreeB = [];
     Api.saveLocal('dm_opacity', '0.78');
-    Api.saveLocal('dm_scale', '0.5');
+    Api.saveLocal('dm_scale', '0.4');
     Api.saveLocal('dm_area', '0');
+    Api.saveLocal('dm_speed', '5');
+    Api.saveLocal('dm_sync', '1');
+    Api.saveLocal('dm_anti', '1');
+    Api.saveLocal('dm_blk_top', '0');
+    Api.saveLocal('dm_blk_bottom', '0');
+    Api.saveLocal('dm_blk_scroll', '0');
+    Api.saveLocal('dm_blk_color', '0');
   }
 
   // ==================================================================
@@ -1282,6 +2138,69 @@ export struct PlayerView {
 
   }
 
+  // ---------- 滑动快进快退提示层 ----------
+  @Builder
+  seekHintLayer() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column() {
+        Row() {
+          Image(this.seekDir >= 0 ? $r('app.media.ic_next') : $r('app.media.ic_prev'))
+            .width(this.fullscreen ? 20 : 13)
+            .height(this.fullscreen ? 20 : 13)
+            .fillColor('#FFFFFF')
+          Text(Utils.clock(this.seekTarget))
+            .fontSize(this.fullscreen ? 30 : 17)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#FFFFFF')
+            .margin({ left: 8 })
+            .letterSpacing(0.5)
+          Text(' / ' + Utils.clock(this.duration))
+            .fontSize(this.fullscreen ? 15 : 11)
+            .fontColor('#99FFFFFF')
+            .margin({ left: 2 })
+        }
+        .alignItems(VerticalAlign.Center)
+
+        Text((this.seekDir >= 0 ? '快进 ' : '快退 ') + Math.floor(Math.abs(this.seekDelta)).toString() + ' 秒')
+          .fontSize(this.fullscreen ? 13 : 10)
+          .fontColor(Theme.accent)
+          .margin({ top: this.fullscreen ? 6 : 3 })
+      }
+      .padding({
+        left: this.fullscreen ? 22 : 14,
+        right: this.fullscreen ? 22 : 14,
+        top: this.fullscreen ? 14 : 8,
+        bottom: this.fullscreen ? 14 : 8
+      })
+      .backgroundColor('#A6000000')
+      .borderRadius(14)
+
+      Column() {
+        Blank()
+        Stack({ alignContent: Alignment.Start }) {
+          Row()
+            .width('100%')
+            .height(3)
+            .backgroundColor('#40FFFFFF')
+            .borderRadius(2)
+          Row()
+            .width(this.swipePercent(this.seekTarget))
+            .height(3)
+            .backgroundColor(Theme.accent)
+            .borderRadius(2)
+        }
+        .width('86%')
+        .height(3)
+        .margin({ bottom: this.fullscreen ? 34 : 12 })
+      }
+      .width('100%')
+      .height('100%')
+    }
+    .width('100%')
+    .height('100%')
+    .hitTestBehavior(HitTestMode.None)
+  }
+
   // ---------- 竖屏控制层 ----------
   @Builder
   portraitOverlay() {
@@ -1300,31 +2219,33 @@ export struct PlayerView {
 
       Blank()
 
-      Row({ space: 44 }) {
-        this.roundBtn($r('app.media.ic_prev'), 44, 20, () => {
-          this.switchEpisode(this.currentIndex - 1);
-        })
-        Stack({ alignContent: Alignment.Center }) {
-          if (this.playing) {
-            Image($r('app.media.bili_pause')).width(24).height(24)
-          } else {
-            Image($r('app.media.bili_play')).width(26).height(26)
+      if (!this.seekHint) {
+        Row({ space: 44 }) {
+          this.roundBtn($r('app.media.ic_prev'), 44, 20, () => {
+            this.switchEpisode(this.currentIndex - 1);
+          })
+          Stack({ alignContent: Alignment.Center }) {
+            if (this.playing) {
+              Image($r('app.media.bili_pause')).width(24).height(24)
+            } else {
+              Image($r('app.media.bili_play')).width(26).height(26)
+            }
           }
+          .width(56)
+          .height(56)
+          .borderRadius(28)
+          .backgroundColor('#A6000000')
+          .clip(true)
+          .onClick(() => {
+            this.togglePlay();
+          })
+          this.roundBtn($r('app.media.ic_next'), 44, 20, () => {
+            this.switchEpisode(this.currentIndex + 1);
+          })
         }
-        .width(56)
-        .height(56)
-        .borderRadius(28)
-        .backgroundColor('#A6000000')
-        .clip(true)
-        .onClick(() => {
-          this.togglePlay();
-        })
-        this.roundBtn($r('app.media.ic_next'), 44, 20, () => {
-          this.switchEpisode(this.currentIndex + 1);
-        })
+        .width('100%')
+        .justifyContent(FlexAlign.Center)
       }
-      .width('100%')
-      .justifyContent(FlexAlign.Center)
 
       Blank()
 
@@ -1355,6 +2276,9 @@ export struct PlayerView {
         .trackThickness(3)
         .width('100%')
         .height(22)
+        .onTouch((e: TouchEvent) => {
+          this.touchSlider = e.type === TouchType.Down || e.type === TouchType.Move;
+        })
         .onChange((value: number, mode: SliderChangeMode) => {
           if (mode === SliderChangeMode.Begin) {
             this.dragging = true;
@@ -1395,7 +2319,7 @@ export struct PlayerView {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .margin({ left: 4 })
         .constraintSize({ maxWidth: '46%' })
-      Text(this.sections.length > 0 ? ('· ' + this.sections.length + '集') : '')
+      Text(this.curEpLabel())
         .fontSize(13)
         .fontColor('#B3FFFFFF')
         .margin({ left: 6 })
@@ -1453,6 +2377,9 @@ export struct PlayerView {
         .trackThickness(2.5)
         .layoutWeight(1)
         .height(46)
+        .onTouch((e: TouchEvent) => {
+          this.touchSlider = e.type === TouchType.Down || e.type === TouchType.Move;
+        })
         .onChange((value: number, mode: SliderChangeMode) => {
           if (mode === SliderChangeMode.Begin) {
             this.dragging = true;
@@ -1574,7 +2501,7 @@ export struct PlayerView {
       .width('100%')
       .height('100%')
 
-      if (this.panel.length === 0) {
+      if (this.panel.length === 0 && !this.seekHint) {
         Row({ space: 46 }) {
           this.roundBtn($r('app.media.ic_prev'), 56, 24, () => {
             this.switchEpisode(this.currentIndex - 1);
@@ -1778,8 +2705,8 @@ export struct PlayerView {
       .margin({ top: 10 })
 
       Row() {
-        this.actionItem($r('app.media.ic_swap'), '换源', false, () => {
-          this.showSource = true;
+        this.actionItem($r('app.media.ic_danmaku'), this.dmSrcLabel(), this.dmSrc !== 'self', () => {
+          this.showDmSrc = true;
         })
         Column() {
           Image(this.favCategory.length > 0 ? $r('app.media.bili_fav_5') : $r('app.media.bili_fav_0'))
@@ -1814,6 +2741,15 @@ export struct PlayerView {
           .fontColor(Theme.text)
           .letterSpacing(0.3)
         Blank()
+        if (this.sources.length > 1) {
+          Text('线路 · ' + this.activeSourceName() + ' ›')
+            .fontSize(12)
+            .fontColor(Theme.sub)
+            .margin({ right: 12 })
+            .onClick(() => {
+              this.showSource = true;
+            })
+        }
         Text(this.detail !== null && this.detail.completed === true ? '已完结 ›' : '更新中 ›')
           .fontSize(12)
           .fontColor(Theme.sub)
@@ -2002,79 +2938,300 @@ export struct PlayerView {
     }
   }
 
+  /** 没有头像时用昵称首字生成初始头像 */
+  private avaInitial(c: CommentItem): string {
+    const n = (c.user_nickname ?? '').trim();
+    if (n.length === 0) {
+      return '匿';
+    }
+    return n.substring(0, 1).toUpperCase();
+  }
+
+  /** 同一个昵称永远得到同一个底色，避免列表滚动时颜色乱跳 */
+  private avaColor(c: CommentItem): string {
+    const n = (c.user_nickname ?? '匿名').trim();
+    let h = 0;
+    for (let i = 0; i < n.length; i++) {
+      h = (h * 31 + n.charCodeAt(i)) % 100000;
+    }
+    const palette: string[] = ['#D96C7B', '#5B8FF9', '#55A98B', '#C08A4E', '#8E7CC3', '#4F9DA6', '#B4718F'];
+    return palette[h % palette.length];
+  }
+
+  /** 当前登录用户伪装成 CommentItem，好复用初始头像/图片头像逻辑 */
+  private meAsUser(): CommentItem {
+    const u = this.user;
+    const item: CommentItem = {
+      id: 0,
+      user_id: u !== null ? u.id : 0,
+      content: '',
+      user_nickname: u !== null ? (u.nickname ?? '我') : '我',
+      user_avatar_url: u !== null ? (u.avatar_url ?? '') : ''
+    };
+    return item;
+  }
+
+  private commentTime(c: CommentItem): string {
+    const raw = c.create_time ?? '';
+    if (raw.length < 10) {
+      return raw;
+    }
+    const s = raw.replace('T', ' ');
+    // 有具体时刻就显示“月-日 时:分”，否则只留日期
+    return s.length >= 16 ? s.substring(5, 16) : s.substring(5, 10);
+  }
+
+  @Builder
+  commentAvatar(c: CommentItem, size: number) {
+    // 初始头像垫在底下：有头像就盖上去，头像加载失败时自然露出首字，不会出现灰饼
+    Stack({ alignContent: Alignment.Center }) {
+      Text(this.avaInitial(c))
+        .fontSize(Math.round(size * 0.42))
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#FFFFFF')
+      if ((c.user_avatar_url ?? '').length > 0) {
+        Image(c.user_avatar_url)
+          .width(size)
+          .height(size)
+          .objectFit(ImageFit.Cover)
+      }
+    }
+    .width(size)
+    .height(size)
+    .borderRadius(size / 2)
+    .clip(true)
+    .backgroundColor(this.avaColor(c))
+  }
+
+  @Builder
+  commentComposer() {
+    Column() {
+      Row() {
+        this.commentAvatar(this.meAsUser(), 32)
+        TextArea({
+          text: this.cmText,
+          placeholder: this.cmReplyId > 0 ? ('回复 ' + this.cmReplyName + '…') : '聊聊这部番剧…'
+        })
+          .placeholderColor(Theme.sub2)
+          .fontSize(14)
+          .fontColor(Theme.text)
+          .backgroundColor('#00000000')
+          .borderRadius(0)
+          .maxLength(1000)
+          .height(this.cmText.length > 0 ? 66 : 40)
+          .padding({ left: 6, right: 4, top: 4, bottom: 4 })
+          .layoutWeight(1)
+          .onChange((v: string) => {
+            this.cmText = v;
+            if (this.cmErr.length > 0) {
+              this.cmErr = '';
+            }
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
+
+      Row() {
+        if (this.cmReplyId > 0) {
+          Row() {
+            Text('回复 ' + this.cmReplyName)
+              .fontSize(11)
+              .fontColor(Theme.accent)
+              .maxLines(1)
+              .constraintSize({ maxWidth: '55%' })
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text('取消')
+              .fontSize(11)
+              .fontColor(Theme.sub2)
+              .margin({ left: 8 })
+              .onClick(() => {
+                this.cmReplyId = 0;
+                this.cmReplyName = '';
+              })
+          }
+        }
+        Blank()
+        Text(this.cmText.length.toString() + '/1000')
+          .fontSize(10)
+          .fontColor(Theme.sub2)
+          .margin({ right: 10 })
+        Text(this.cmSending ? '发送中…' : '发送')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.cmText.trim().length > 0 && !this.cmSending ? '#FFFFFF' : Theme.sub2)
+          .backgroundColor(this.cmText.trim().length > 0 && !this.cmSending ? Theme.accent : Theme.cardHi)
+          .borderRadius(14)
+          .padding({ left: 16, right: 16, top: 6, bottom: 6 })
+          .onClick(() => {
+            this.sendComment();
+          })
+      }
+      .width('100%')
+      .margin({ top: 6 })
+
+      if (this.cmErr.length > 0) {
+        Text(this.cmErr)
+          .fontSize(11)
+          .fontColor(Theme.danger)
+          .width('100%')
+          .margin({ top: 4 })
+      }
+    }
+    .width('100%')
+    .padding(12)
+    .backgroundColor(Theme.card)
+    .borderRadius(Theme.radiusL)
+    .border({ width: 1, color: Theme.line })
+    .margin({ bottom: 10 })
+  }
+
+  @Builder
+  commentCard(c: CommentItem) {
+    Column() {
+      Row() {
+        this.commentAvatar(c, 36)
+        Column() {
+          Text(c.user_nickname ?? '匿名')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Theme.text)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          Text(this.commentTime(c))
+            .fontSize(10)
+            .fontColor(Theme.sub2)
+            .margin({ top: 3 })
+            .width('100%')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+        .margin({ left: 10 })
+
+        Row() {
+          Text('回复')
+            .fontSize(11)
+            .fontColor(Theme.sub2)
+            .margin({ right: 10 })
+            .onClick(() => {
+              this.cmReplyId = c.id;
+              this.cmReplyName = c.user_nickname ?? '匿名';
+              if (this.cmErr.length > 0) {
+                this.cmErr = '';
+              }
+              // 输入框在列表顶部，滚回去，否则点了“回复”看不到自己在回谁
+              try {
+                this.infoScroller.scrollEdge(Edge.Top);
+              } catch (e) {
+                // ignore
+              }
+            })
+          Text((c.is_liked ?? false) ? '♥' : '♡')
+            .fontSize(13)
+            .fontColor((c.is_liked ?? false) ? Theme.accent : Theme.sub2)
+          if ((c.like_count ?? 0) > 0) {
+            Text((c.like_count ?? 0).toString())
+              .fontSize(11)
+              .fontColor((c.is_liked ?? false) ? Theme.accent : Theme.sub2)
+              .margin({ left: 3 })
+          }
+        }
+        .margin({ left: 8 })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Text(c.content)
+        .fontSize(14)
+        .fontColor(Theme.text)
+        .lineHeight(22)
+        .width('100%')
+        .margin({ top: 10 })
+
+      if (c.replies !== undefined && c.replies !== null && c.replies.length > 0) {
+        Column() {
+          ForEach(c.replies, (r: CommentItem, i: number) => {
+            Row() {
+              this.commentAvatar(r, 24)
+              Column() {
+                Row() {
+                  Text(r.user_nickname ?? '匿名')
+                    .fontSize(12)
+                    .fontColor(Theme.sub)
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .constraintSize({ maxWidth: '62%' })
+                  Text(this.commentTime(r))
+                    .fontSize(10)
+                    .fontColor(Theme.sub2)
+                    .margin({ left: 6 })
+                }
+                Text(r.content)
+                  .fontSize(13)
+                  .fontColor(Theme.text)
+                  .lineHeight(19)
+                  .width('100%')
+                  .margin({ top: 3 })
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+              .margin({ left: 8 })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Top)
+            .padding({ top: 8, bottom: 8 })
+            .border((i === 0) ? { width: { top: 1 }, color: Theme.line } : { width: 0 })
+          }, (r: CommentItem, i: number) => 'r' + r.id.toString() + '_' + i.toString())
+        }
+        .width('100%')
+        .padding({ left: 10, right: 10, top: 2, bottom: 2 })
+        .backgroundColor('#14FFFFFF')
+        .borderRadius(Theme.radius)
+        .margin({ top: 10 })
+      } else if ((c.reply_count ?? 0) > 0) {
+        Text('共 ' + (c.reply_count ?? 0) + ' 条回复')
+          .fontSize(11)
+          .fontColor(Theme.accent)
+          .margin({ top: 8 })
+      }
+    }
+    .alignItems(HorizontalAlign.Start)
+    .width('100%')
+    .padding(14)
+    .backgroundColor(Theme.card)
+    .borderRadius(Theme.radiusL)
+    .border({ width: 1, color: Theme.line })
+  }
+
   @Builder
   commentsBlock() {
     Column() {
+      this.commentComposer()
       if (this.comments.length === 0) {
         EmptyBox({ text: '还没有评论' })
       } else {
         ForEach(this.comments, (c: CommentItem, i: number) => {
-          Row() {
-            if ((c.user_avatar_url ?? '').length > 0) {
-              Image(c.user_avatar_url)
-                .width(32)
-                .height(32)
-                .borderRadius(16)
-                .objectFit(ImageFit.Cover)
-            } else {
-              Stack() {
-                Text('次')
-                  .fontSize(12)
-                  .fontColor(Theme.sub)
-              }
-              .width(32)
-              .height(32)
-              .borderRadius(16)
-              .backgroundColor(Theme.cardHi)
-            }
-
-            Column() {
-              Row() {
-                Text(c.user_nickname ?? '匿名')
-                  .fontSize(12)
-                  .fontColor(Theme.sub)
-                Blank()
-                if ((c.like_count ?? 0) > 0) {
-                  Text('♥ ' + (c.like_count ?? 0))
-                    .fontSize(11)
-                    .fontColor(Theme.sub2)
-                }
-              }
-              .width('100%')
-              Text(c.content)
-                .fontSize(14)
-                .fontColor(Theme.text)
-                .lineHeight(21)
-                .width('100%')
-                .margin({ top: 4 })
-              Text((c.create_time ?? '').substring(0, Math.min(16, (c.create_time ?? '').length)).replace('T', ' '))
-                .fontSize(10)
-                .fontColor(Theme.sub2)
-                .margin({ top: 6 })
-            }
-            .alignItems(HorizontalAlign.Start)
-            .layoutWeight(1)
-            .margin({ left: 10 })
+          Column() {
+            this.commentCard(c)
           }
           .width('100%')
-          .alignItems(VerticalAlign.Top)
-          .padding({ top: 12, bottom: 12 })
+          .margin({ top: i === 0 ? 4 : 10 })
         }, (c: CommentItem, i: number) => c.id.toString() + '_' + i.toString())
         Text('共 ' + this.commentTotal + ' 条评论')
           .fontSize(11)
           .fontColor(Theme.sub2)
           .width('100%')
           .textAlign(TextAlign.Center)
-          .padding({ top: 16, bottom: 24 })
+          .padding({ top: 18, bottom: 24 })
       }
     }
     .width('100%')
-    .padding({ top: 4 })
+    .padding({ left: 2, right: 2 })
   }
 
   @Builder
   infoPanel() {
-    Scroll() {
+    Scroll(this.infoScroller) {
       Column() {
         this.infoHeader()
         if (this.infoTab === 0) {
@@ -2269,24 +3426,56 @@ export struct PlayerView {
     }
   }
 
+  /** 屏蔽开关状态（0 底部 / 1 顶部 / 2 滚动 / 3 彩色），在 Builder 内直接读状态才能触发刷新 */
+  private blkOn(kind: number): boolean {
+    if (kind === 0) {
+      return this.blkBottom;
+    }
+    if (kind === 1) {
+      return this.blkTop;
+    }
+    if (kind === 2) {
+      return this.blkScroll;
+    }
+    return this.blkColor;
+  }
+
+  private toggleBlk(kind: number): void {
+    if (kind === 0) {
+      this.blkBottom = !this.blkBottom;
+      Api.saveLocal('dm_blk_bottom', this.blkBottom ? '1' : '0');
+    } else if (kind === 1) {
+      this.blkTop = !this.blkTop;
+      Api.saveLocal('dm_blk_top', this.blkTop ? '1' : '0');
+    } else if (kind === 2) {
+      this.blkScroll = !this.blkScroll;
+      Api.saveLocal('dm_blk_scroll', this.blkScroll ? '1' : '0');
+    } else {
+      this.blkColor = !this.blkColor;
+      Api.saveLocal('dm_blk_color', this.blkColor ? '1' : '0');
+    }
+  }
+
   @Builder
-  dmBlockBtn(icon: Resource, label: string, on: boolean, action: () => void) {
+  dmBlockBtn(icon: Resource, label: string, kind: number) {
     Column() {
       Column() {
-        this.boldIcon(icon, 22, on ? '#E8919A' : '#CCFFFFFF')
+        this.boldIcon(icon, 22, this.blkOn(kind) ? '#E8919A' : '#CCFFFFFF')
       }
       .width('100%')
       .height(42)
       .borderRadius(9)
       .margin({ left: 4, right: 4 })
-      .backgroundColor(on ? '#4A2E32' : '#4A4A4A')
-      .border({ width: on ? 1 : 0, color: '#E06A76' })
+      .backgroundColor(this.blkOn(kind) ? '#4A2E32' : '#4A4A4A')
+      .border({ width: this.blkOn(kind) ? 1 : 0, color: '#E06A76' })
       .justifyContent(FlexAlign.Center)
-      .onClick(action)
+      .onClick(() => {
+        this.toggleBlk(kind);
+      })
 
       Text(label)
         .fontSize(10)
-        .fontColor(on ? '#E8919A' : '#A6FFFFFF')
+        .fontColor(this.blkOn(kind) ? '#E8919A' : '#A6FFFFFF')
         .margin({ top: 4 })
         .maxLines(1)
     }
@@ -2323,11 +3512,96 @@ export struct PlayerView {
   }
 
   @Builder
+  dmSpeedBox(label: string, sec: number) {
+    Text(label)
+      .fontSize(11)
+      .fontColor(this.dmSpeedSec === sec ? '#E8919A' : '#A6FFFFFF')
+      .textAlign(TextAlign.Center)
+      .height(30)
+      .layoutWeight(1)
+      .margin({ left: 2, right: 2 })
+      .backgroundColor(this.dmSpeedSec === sec ? '#4A2E32' : '#4A4A4A')
+      .borderRadius(7)
+      .border({ width: this.dmSpeedSec === sec ? 1 : 0, color: '#E06A76' })
+      .onClick(() => {
+        this.dmSpeedSec = sec;
+        Api.saveLocal('dm_speed', sec.toString());
+      })
+  }
+
+  /** 开关状态（0 防重叠 / 1 同步速度） */
+  private switchOn(kind: number): boolean {
+    return kind === 0 ? this.dmAnti : this.dmSync;
+  }
+
+  private toggleSwitch(kind: number): void {
+    if (kind === 0) {
+      this.dmAnti = !this.dmAnti;
+      Api.saveLocal('dm_anti', this.dmAnti ? '1' : '0');
+    } else {
+      this.dmSync = !this.dmSync;
+      Api.saveLocal('dm_sync', this.dmSync ? '1' : '0');
+    }
+  }
+
+  @Builder
+  dmSwitchRow(label: string, desc: string, kind: number) {
+    Row() {
+      Column() {
+        Text(label)
+          .fontSize(13)
+          .fontColor('#FFFFFF')
+        Text(desc)
+          .fontSize(10)
+          .fontColor('#80FFFFFF')
+          .margin({ top: 2 })
+          .maxLines(1)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Toggle({ type: ToggleType.Switch, isOn: this.switchOn(kind) })
+        .selectedColor('#E06A76')
+        .switchPointColor('#FFFFFF')
+        .width(38)
+        .height(22)
+        .onChange((isOn: boolean) => {
+          if (isOn !== this.switchOn(kind)) {
+            this.toggleSwitch(kind);
+          }
+        })
+    }
+    .width('100%')
+    .height(46)
+    .margin({ top: 4 })
+  }
+
+  @Builder
   dmsetPanel() {
     Column() {
       Scroll() {
         Column() {
           this.panelHeader('弹幕设置')
+
+          Row() {
+            Text('来源')
+              .fontSize(11)
+              .fontColor('#80FFFFFF')
+            Text('：' + this.dmSourceLine())
+              .fontSize(11)
+              .fontColor('#B3FFFFFF')
+              .layoutWeight(1)
+              .maxLines(2)
+              .margin({ left: 2 })
+            Text('切换')
+              .fontSize(11)
+              .fontColor(Theme.accent)
+              .onClick(() => {
+                this.showDmSrc = true;
+              })
+          }
+          .width('100%')
+          .padding({ left: 2, right: 2, bottom: 6 })
 
         Row() {
           Text('不透明度')
@@ -2366,18 +3640,34 @@ export struct PlayerView {
           .margin({ top: 10, bottom: 8 })
 
         Row() {
-          this.dmBlockBtn($r('app.media.ic_dm_bottom'), '屏蔽底部', this.blkBottom, () => {
-            this.blkBottom = !this.blkBottom;
-          })
-          this.dmBlockBtn($r('app.media.ic_dm_top'), '屏蔽顶部', this.blkTop, () => {
-            this.blkTop = !this.blkTop;
-          })
-          this.dmBlockBtn($r('app.media.ic_dm_scroll'), '屏蔽滚动', this.blkScroll, () => {
-            this.blkScroll = !this.blkScroll;
-          })
-          this.dmBlockBtn($r('app.media.ic_dm_color'), '屏蔽彩色', this.blkColor, () => {
-            this.blkColor = !this.blkColor;
-          })
+          this.dmBlockBtn($r('app.media.ic_dm_bottom'), '屏蔽底部', 0)
+          this.dmBlockBtn($r('app.media.ic_dm_top'), '屏蔽顶部', 1)
+          this.dmBlockBtn($r('app.media.ic_dm_scroll'), '屏蔽滚动', 2)
+          this.dmBlockBtn($r('app.media.ic_dm_color'), '屏蔽彩色', 3)
+        }
+        .width('100%')
+
+        Text('防重叠与同步')
+          .fontSize(13)
+          .fontColor('#B3FFFFFF')
+          .width('100%')
+          .margin({ top: 10 })
+
+        this.dmSwitchRow('防止弹幕重叠', '同一轨道错开出现，避免压字', 0)
+        this.dmSwitchRow('同步视频速度', '二倍速时弹幕同步变快', 1)
+
+        Text('弹幕速度')
+          .fontSize(13)
+          .fontColor('#B3FFFFFF')
+          .width('100%')
+          .margin({ top: 8, bottom: 6 })
+
+        Row() {
+          this.dmSpeedBox(DM_SPEED_NAME[0], DM_SPEED_SEC[0])
+          this.dmSpeedBox(DM_SPEED_NAME[1], DM_SPEED_SEC[1])
+          this.dmSpeedBox(DM_SPEED_NAME[2], DM_SPEED_SEC[2])
+          this.dmSpeedBox(DM_SPEED_NAME[3], DM_SPEED_SEC[3])
+          this.dmSpeedBox(DM_SPEED_NAME[4], DM_SPEED_SEC[4])
         }
         .width('100%')
 
@@ -2430,7 +3720,7 @@ export struct PlayerView {
       .width('100%')
     }
     .scrollBar(BarState.Off)
-    .height(282)
+    .height(280)
 
     Text('恢复默认设置')
       .fontSize(13)
@@ -2463,7 +3753,7 @@ export struct PlayerView {
     }
     .width(326)
     .padding({ left: 18, right: 18, top: 10, bottom: 10 })
-    .constraintSize({ maxHeight: 350 })
+    .constraintSize({ maxHeight: 380 })
     .backgroundColor('#F21F1F1F')
     .borderRadius(16)
     .clip(true)
@@ -2507,6 +3797,22 @@ export struct PlayerView {
 
   // ---------- 弹幕发送 ----------
   @Builder
+  dmModeChip(label: string, mode: number) {
+    Text(label)
+      .fontSize(11)
+      .fontColor(this.dmMode === mode ? '#FFFFFF' : '#A6FFFFFF')
+      .textAlign(TextAlign.Center)
+      .height(26)
+      .padding({ left: 14, right: 14 })
+      .margin({ right: 8 })
+      .backgroundColor(this.dmMode === mode ? '#E4565F' : '#4A4A4A')
+      .borderRadius(13)
+      .onClick(() => {
+        this.dmMode = mode;
+      })
+  }
+
+  @Builder
   dmSendPanel() {
     Column() {
       Row() {
@@ -2536,6 +3842,18 @@ export struct PlayerView {
       .justifyContent(FlexAlign.SpaceBetween)
 
       Row() {
+        this.dmModeChip('滚动', 0)
+        this.dmModeChip('顶部', 1)
+        this.dmModeChip('底部', 2)
+        Blank()
+        Text(this.dmText.length + '/100')
+          .fontSize(10)
+          .fontColor('#80FFFFFF')
+      }
+      .width('100%')
+      .margin({ top: 10 })
+
+      Row() {
         TextInput({ text: this.dmText, placeholder: '发送一条友好的弹幕吧' })
           .fontSize(12)
           .fontColor('#FFFFFF')
@@ -2544,6 +3862,7 @@ export struct PlayerView {
           .borderRadius(18)
           .height(36)
           .padding({ left: 14 })
+          .maxLength(100)
           .layoutWeight(1)
           .onChange((v: string) => {
             this.dmText = v;
@@ -2777,7 +4096,7 @@ export struct PlayerView {
   @Builder
   sourceSheet() {
     Column() {
-      Text('换源')
+      Text('播放线路')
         .fontSize(14)
         .fontColor(Theme.text)
         .width('100%')
@@ -2814,6 +4133,219 @@ export struct PlayerView {
     }
     .width('100%')
     .padding({ bottom: 16 })
+    .backgroundColor(Theme.bgAlt)
+    .borderRadius({ topLeft: 18, topRight: 18 })
+  }
+
+  @Builder
+  dmSrcRow(kind: string, title: string, sub: string) {
+    Row() {
+      Column() {
+        Text(title)
+          .fontSize(14)
+          .fontColor(this.dmSrc === kind ? Theme.accent : Theme.text)
+        Text(sub)
+          .fontSize(10)
+          .fontColor(Theme.sub2)
+          .lineHeight(15)
+          .margin({ top: 3 })
+          .maxLines(2)
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      if (this.dmSrc === kind) {
+        Text('✓')
+          .fontSize(14)
+          .fontColor(Theme.accent)
+      }
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 11, bottom: 11 })
+    .onClick(() => {
+      this.useDmSource(kind);
+    })
+  }
+
+  @Builder
+  dmSrcStatus(kind: string) {
+    if (this.dmSrc === kind && this.dmSrcNote.length > 0) {
+      Text(this.dmSrcNote)
+        .fontSize(10)
+        .fontColor(this.dmSrcNote.indexOf('条') >= 0 ? '#7ED39A' : '#E97F84')
+        .lineHeight(15)
+        .width('100%')
+        .padding({ left: 16, right: 16, bottom: 6 })
+    }
+  }
+
+  @Builder
+  dmSourceSheet() {
+    Column() {
+      Row() {
+        Text('弹幕换源')
+          .fontSize(14)
+          .fontColor(Theme.text)
+        Blank()
+        Text('关闭')
+          .fontSize(12)
+          .fontColor(Theme.sub2)
+          .onClick(() => {
+            this.showDmSrc = false;
+          })
+      }
+      .width('100%')
+      .padding({ left: 16, right: 16, top: 14, bottom: 4 })
+
+      Scroll() {
+        Column() {
+          this.dmSrcRow('self', '本站弹幕', '与番剧集数严格对应，默认选择')
+
+          this.dmSrcRow('bili', '哔哩哔哩弹幕',
+            this.biliCids.length > 0
+              ? ('已绑定「' + this.biliBoundTitle + '」· 第 ' + this.biliEpShow() + ' / ' +
+                this.biliCids.length + ' 集')
+              : '免登录，弹幕量最大；第一次用需要匹配一次番剧')
+          this.dmSrcStatus('bili')
+
+          if (this.dmSrc === 'bili' && this.biliCids.length === 0) {
+            Text(this.biliCands.length > 0 ? '重新搜索 B 站番剧' : '搜索 B 站番剧')
+              .fontSize(12)
+              .fontColor(Theme.accent)
+              .width('100%')
+              .padding({ left: 16, bottom: 8 })
+              .onClick(() => {
+                this.autoMatchBili();
+              })
+          }
+
+          if (this.dmSrc === 'bili' && this.biliCids.length > 0) {
+            Row() {
+              Text('对应 B 站集数')
+                .fontSize(11)
+                .fontColor(Theme.sub2)
+              Blank()
+              Text('－')
+                .fontSize(16)
+                .fontColor(Theme.text)
+                .padding({ left: 14, right: 14 })
+                .onClick(() => {
+                  this.nudgeBiliOffset(-1);
+                })
+              Text(this.biliEpShow().toString())
+                .fontSize(13)
+                .fontColor(Theme.accent)
+              Text('＋')
+                .fontSize(16)
+                .fontColor(Theme.text)
+                .padding({ left: 14, right: 14 })
+                .onClick(() => {
+                  this.nudgeBiliOffset(1);
+                })
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16, bottom: 8 })
+
+            Text('重新匹配番剧')
+              .fontSize(12)
+              .fontColor(Theme.accent)
+              .width('100%')
+              .padding({ left: 16, bottom: 10 })
+              .onClick(() => {
+                this.biliCids = [];
+                this.autoMatchBili();
+              })
+          }
+
+          if (this.dmSrcBusy) {
+            Row() {
+              LoadingProgress()
+                .width(14)
+                .height(14)
+                .color(Theme.accent)
+              Text('正在匹配…')
+                .fontSize(11)
+                .fontColor(Theme.sub2)
+                .margin({ left: 6 })
+            }
+            .width('100%')
+            .padding({ left: 16, bottom: 8 })
+          }
+
+          if (this.biliCands.length > 0) {
+            Text('B 站搜到这些，点一下绑定：')
+              .fontSize(10)
+              .fontColor(Theme.sub2)
+              .width('100%')
+              .padding({ left: 16, bottom: 2 })
+            ForEach(this.biliCands, (c: BiliSeason) => {
+              Row() {
+                Text(c.title)
+                  .fontSize(13)
+                  .fontColor(Theme.text)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                if (c.epCount > 0) {
+                  Text(c.epCount + ' 集')
+                    .fontSize(11)
+                    .fontColor(Theme.sub2)
+                    .margin({ left: 8 })
+                }
+              }
+              .width('100%')
+              .padding({ left: 16, right: 16, top: 10, bottom: 10 })
+              .onClick(() => {
+                this.bindBili(c);
+              })
+            }, (c: BiliSeason) => c.seasonId.toString())
+          }
+
+          Row() {
+            TextInput({ placeholder: '搜不到就贴 B 站链接：…/bangumi/play/ep123456', text: this.biliLink })
+              .fontSize(11)
+              .fontColor(Theme.text)
+              .placeholderColor(Theme.sub2)
+              .backgroundColor(Theme.cardHi)
+              .borderRadius(8)
+              .height(34)
+              .layoutWeight(1)
+              .onChange((v: string) => {
+                this.biliLink = v;
+              })
+            Button('绑定')
+              .fontSize(11)
+              .fontColor('#FFFFFF')
+              .backgroundColor(Theme.accent)
+              .height(34)
+              .margin({ left: 8 })
+              .onClick(() => {
+                this.bindBiliLink();
+              })
+          }
+          .width('100%')
+          .padding({ left: 16, right: 16, top: 6, bottom: 8 })
+
+          this.dmSrcRow('ddp', '弹弹play 弹幕',
+            this.ddpReady
+              ? '官方弹幕库 + 关联第三方站点，按番名/集数自动匹配'
+              : '还没配置（我的 → 设置 → 外部弹幕 填 AppId / AppSecret）')
+          this.dmSrcStatus('ddp')
+
+          Text('外部弹幕按番名与集数匹配，可能与画面有几秒偏差；对不上时用「对应 B 站集数」微调。\n' +
+            'B 站弹幕来源：哔哩哔哩；弹弹play 数据来源：弹弹play开放弹幕网络')
+            .fontSize(10)
+            .fontColor(Theme.sub2)
+            .lineHeight(15)
+            .width('100%')
+            .padding({ left: 16, right: 16, top: 6, bottom: 14 })
+        }
+        .width('100%')
+      }
+      .constraintSize({ maxHeight: 350 })
+      .scrollBar(BarState.Off)
+    }
+    .width('100%')
     .backgroundColor(Theme.bgAlt)
     .borderRadius({ topLeft: 18, topRight: 18 })
   }
@@ -2980,10 +4512,44 @@ export struct PlayerView {
             } else {
               this.portraitOverlay()
             }
+
+            if (this.seekHint) {
+              this.seekHintLayer()
+            }
           }
           .width('100%')
           .height(this.fullscreen ? '100%' : this.portraitH)
           .backgroundColor('#000000')
+          .onAreaChange((oldArea: Area, newArea: Area) => {
+            const w = Number(newArea.width);
+            const h = Number(newArea.height);
+            if (w > 1 && h > 1) {
+              this.swipeW = w;
+              this.swipeH = h;
+            }
+          })
+          .onTouch((e: TouchEvent) => {
+            if (e.type === TouchType.Down && e.touches.length > 0) {
+              this.downY = e.touches[0].y;
+            } else if (e.type === TouchType.Up || e.type === TouchType.Cancel) {
+              this.touchSlider = false;
+            }
+          })
+          .parallelGesture(
+            PanGesture({ fingers: 1, direction: PanDirection.Horizontal, distance: 10 })
+              .onActionStart(() => {
+                this.onSwipeStart();
+              })
+              .onActionUpdate((ev: GestureEvent) => {
+                this.onSwipeUpdate(ev);
+              })
+              .onActionEnd(() => {
+                this.onSwipeEnd();
+              })
+              .onActionCancel(() => {
+                this.onSwipeEnd();
+              })
+          )
         }
         .width('100%')
         .padding({ top: this.fullscreen ? 0 : this.topInset })
@@ -3064,6 +4630,20 @@ export struct PlayerView {
               this.closePanels();
             })
           this.sourceSheet()
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#99000000')
+      }
+
+      if (this.showDmSrc) {
+        Column() {
+          Blank()
+            .layoutWeight(1)
+            .onClick(() => {
+              this.showDmSrc = false;
+            })
+          this.dmSourceSheet()
         }
         .width('100%')
         .height('100%')

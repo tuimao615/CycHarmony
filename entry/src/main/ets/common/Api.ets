@@ -3,7 +3,7 @@ import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import {
-  Advert, ApiResp, CommentItem, DanmakuBody, DanmakuItem, FavoriteBody, FavoriteItem,
+  Advert, ApiResp, CommentItem, CommentPostBody, DanmakuBody, DanmakuItem, FavoriteBody, FavoriteItem,
   HistoryItem, HomeGroup, ListResp, LoginBody, LoginResp, Notice, PlayUrl, RankGroup,
   RegisterBody, ReportBody, Section, Topic, UserInfo, VideoCard, VideoDetail, WeekdayGroup, Zone,
   HotResp, SuggestResp, DanmakuResp
@@ -274,8 +274,26 @@ export class Api {
   }
 
   static comments(videoId: number, page: number): Promise<ListResp<CommentItem>> {
-    const q: Record<string, string> = { 'page': page.toString(), 'page_size': '20' };
+    const q: Record<string, string> = { 'page': page.toString(), 'page_size': '20', 'order_by': 'time' };
     return Api.request<ListResp<CommentItem>>('/videos/' + videoId + '/comments',
+      http.RequestMethod.GET, q, undefined, true, false);
+  }
+
+  /** 发表评论；parentId > 0 时是回复（与网页端 POST /comments 的 body 完全一致） */
+  static postComment(videoId: number, content: string, parentId: number = 0): Promise<CommentItem> {
+    const body: CommentPostBody = {
+      video_id: videoId,
+      content: content,
+      parent_id: parentId > 0 ? parentId : null
+    };
+    return Api.request<CommentItem>('/comments', http.RequestMethod.POST,
+      undefined, JSON.stringify(body), true);
+  }
+
+  /** 某条评论的回复列表 */
+  static commentReplies(commentId: number, page: number): Promise<ListResp<CommentItem>> {
+    const q: Record<string, string> = { 'page': page.toString(), 'page_size': '20' };
+    return Api.request<ListResp<CommentItem>>('/comments/' + commentId + '/replies',
       http.RequestMethod.GET, q, undefined, true, false);
   }
 

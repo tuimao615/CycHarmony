@@ -1,6 +1,7 @@
 import { router } from '@kit.ArkUI';
 import { promptAction } from '@kit.ArkUI';
 import { Api } from '../common/Api';
+import { ExternalDanmaku } from '../common/ExternalDanmaku';
 import { Theme } from '../common/Theme';
 
 @Entry
@@ -13,8 +14,30 @@ struct SettingsPage {
   @State skipSec: number = 90;
   @State speed: number = 1.0;
   @State ready: boolean = false;
+  @State ddpId: string = '';
+  @State ddpSecret: string = '';
+  @State ddpTest: string = '';
+  @State ddpTesting: boolean = false;
+
+  private async testDdp(): Promise<void> {
+    if (this.ddpTesting) {
+      return;
+    }
+    this.ddpTesting = true;
+    this.ddpTest = '正在请求 api.dandanplay.net…';
+    const msg = await ExternalDanmaku.ddpPing(this.ddpId, this.ddpSecret);
+    this.ddpTest = msg;
+    this.ddpTesting = false;
+    promptAction.showToast({ message: msg });
+  }
 
   aboutToAppear(): void {
+    Api.readLocal('ddp_appid', '').then((v) => {
+      this.ddpId = v;
+    });
+    Api.readLocal('ddp_secret', '').then((v) => {
+      this.ddpSecret = v;
+    });
     Api.readLocal('danmaku_on', '1').then((v) => {
       this.danmakuOn = v === '1';
     });
@@ -131,6 +154,94 @@ struct SettingsPage {
               .fontColor(Theme.sub2)
               .width('100%')
               .padding({ left: 14, right: 14, bottom: 14 })
+          }
+          .width('100%')
+          .backgroundColor(Theme.card)
+          .borderRadius(Theme.radiusL)
+
+          Column() {
+            Row() {
+              Text('外部弹幕 · 弹弹play')
+                .fontSize(15)
+                .fontColor(Theme.text)
+              Blank()
+              Text('可选')
+                .fontSize(11)
+                .fontColor(Theme.sub2)
+            }
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 14, bottom: 2 })
+
+            Text('弹弹play 的弹幕库最全，也带上它关联的 B 站/A 站弹幕；接口要鉴权，去 dev.dandanplay.com 申请 AppId / AppSecret 填这里。不填不影响 B 站弹幕和本站弹幕。')
+              .fontSize(10)
+              .fontColor(Theme.sub2)
+              .lineHeight(15)
+              .width('100%')
+              .padding({ left: 14, right: 14, top: 4, bottom: 8 })
+
+            TextInput({ placeholder: 'AppId', text: this.ddpId })
+              .fontSize(13)
+              .fontColor(Theme.text)
+              .placeholderColor(Theme.sub2)
+              .backgroundColor(Theme.cardHi)
+              .borderRadius(8)
+              .height(40)
+              .margin({ left: 14, right: 14 })
+              .onChange((v: string) => {
+                this.ddpId = v.trim();
+              })
+
+            TextInput({ placeholder: 'AppSecret', text: this.ddpSecret })
+              .type(InputType.Password)
+              .fontSize(13)
+              .fontColor(Theme.text)
+              .placeholderColor(Theme.sub2)
+              .backgroundColor(Theme.cardHi)
+              .borderRadius(8)
+              .height(40)
+              .margin({ left: 14, right: 14, top: 8 })
+              .onChange((v: string) => {
+                this.ddpSecret = v.trim();
+              })
+
+            Row() {
+              Blank()
+              Button(this.ddpTesting ? '测试中…' : '测试连接')
+                .fontSize(13)
+                .fontColor(Theme.accent)
+                .backgroundColor(Theme.cardHi)
+                .height(34)
+                .padding({ left: 16, right: 16 })
+                .enabled(!this.ddpTesting)
+                .onClick(() => {
+                  this.testDdp();
+                })
+              Button('保存')
+                .fontSize(13)
+                .fontColor('#FFFFFF')
+                .backgroundColor(Theme.accent)
+                .height(34)
+                .padding({ left: 22, right: 22 })
+                .margin({ left: 8 })
+                .onClick(() => {
+                  Api.saveLocal('ddp_appid', this.ddpId);
+                  Api.saveLocal('ddp_secret', this.ddpSecret);
+                  promptAction.showToast({
+                    message: this.ddpId.length > 0 && this.ddpSecret.length > 0 ? '已保存，播放页可用弹弹play' : '已清空弹弹play配置'
+                  });
+                })
+            }
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 10, bottom: this.ddpTest.length > 0 ? 4 : 14 })
+
+            if (this.ddpTest.length > 0) {
+              Text(this.ddpTest)
+                .fontSize(11)
+                .fontColor(this.ddpTest.indexOf('可用') >= 0 ? '#7ED39A' : '#E97F84')
+                .lineHeight(16)
+                .width('100%')
+                .padding({ left: 14, right: 14, bottom: 14 })
+            }
           }
           .width('100%')
           .backgroundColor(Theme.card)

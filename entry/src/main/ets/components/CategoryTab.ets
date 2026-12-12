@@ -17,6 +17,8 @@ export struct CategoryTab {
   @State tag: string = '';
   @State years: string[] = [];
   @State tags: string[] = [];
+  /** 接口 categories 里混着站点提示语（“分类资源不代表全部资源”），它不是筛选项，单独当说明文字渲染 */
+  @State tagHint: string = '';
   @State loading: boolean = true;
   @State errMsg: string = '';
   @State total: number = 0;
@@ -44,7 +46,18 @@ export struct CategoryTab {
     if (this.zoneIndex < this.zones.length) {
       const f = this.zones[this.zoneIndex].filters;
       this.years = f !== undefined ? (f.years ?? []) : [];
-      this.tags = f !== undefined ? (f.categories ?? []) : [];
+      const cats: string[] = f !== undefined ? (f.categories ?? []) : [];
+      const pure: string[] = [];
+      let hint: string = '';
+      for (const c of cats) {
+        if (c.indexOf('不代表') >= 0) {
+          hint = c;
+        } else if (c.length > 0) {
+          pure.push(c);
+        }
+      }
+      this.tagHint = hint;
+      this.tags = pure;
     }
   }
 
@@ -130,17 +143,23 @@ export struct CategoryTab {
     })
   }
 
+  /** 筛选/排序选中判断必须写在使用处：@Builder 的按值参数不会跟着状态重绘（这是选中框不出现的根因） */
   @Builder
-  textChip(label: string, active: boolean, onTap: () => void) {
+  filterChip(label: string, kind: string, value: string) {
     Text(label)
       .fontSize(13)
-      .fontColor(active ? Theme.accent : Theme.sub)
+      .fontColor((kind === 'year' ? this.year === value : this.tag === value) ? Theme.accent : Theme.sub)
       .padding({ left: 15, right: 15, top: 8, bottom: 8 })
-      .backgroundColor(active ? Theme.accentBg : '#00000000')
-      .border({ width: active ? 1 : 0, color: Theme.accent })
+      .backgroundColor((kind === 'year' ? this.year === value : this.tag === value) ? Theme.accentBg : '#00000000')
+      .border({
+        width: 1,
+        color: (kind === 'year' ? this.year === value : this.tag === value) ? Theme.accent : '#00000000'
+      })
       .borderRadius(17)
       .margin({ right: 10 })
-      .onClick(onTap)
+      .onClick(() => {
+        this.pickFilter(kind, value);
+      })
   }
 
   @Builder
@@ -150,13 +169,36 @@ export struct CategoryTab {
       .fontColor(this.order === i ? Theme.accent : Theme.sub)
       .padding({ left: 15, right: 15, top: 8, bottom: 8 })
       .backgroundColor(this.order === i ? Theme.accentBg : '#00000000')
-      .border({ width: this.order === i ? 1 : 0, color: Theme.accent })
+      .border({ width: 1, color: this.order === i ? Theme.accent : '#00000000' })
       .borderRadius(17)
       .margin({ right: 10 })
       .onClick(() => {
-        this.order = i;
-        this.reload();
+        this.pickOrder(i);
       })
+  }
+
+  /** 选同一个筛选项不再变化（之前是 toggle，连点会在“筛选”和“不筛选”之间来回跳） */
+  private pickFilter(kind: string, value: string): void {
+    if (kind === 'year') {
+      if (this.year === value) {
+        return;
+      }
+      this.year = value;
+    } else {
+      if (this.tag === value) {
+        return;
+      }
+      this.tag = value;
+    }
+    this.reload();
+  }
+
+  private pickOrder(i: number): void {
+    if (this.order === i) {
+      return;
+    }
+    this.order = i;
+    this.reload();
   }
 
   build() {
@@ -192,18 +234,32 @@ export struct CategoryTab {
       } else {
         Scroll() {
           Column() {
-            Scroll() {
-              Row() {
-                ForEach(this.zones, (z: Zone, i: number) => {
-                  this.zoneChip(z, i)
-                }, (z: Zone) => z.id.toString())
+            Row() {
+              Scroll() {
+                Row() {
+                  ForEach(this.zones, (z: Zone, i: number) => {
+                    this.zoneChip(z, i)
+                  }, (z: Zone) => z.id.toString())
+                }
+                .padding({ left: Theme.pagePadding, right: 10 })
               }
-              .padding({ left: Theme.pagePadding, right: Theme.pagePadding })
+              .scrollable(ScrollDirection.Horizontal)
+              .scrollBar(BarState.Off)
+              .layoutWeight(1)
+              .align(Alignment.Start)
+
+              if (this.tagHint.length > 0) {
+                Text(this.tagHint)
+                  .fontSize(10)
+                  .fontColor(Theme.sub2)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ maxWidth: 150 })
+                  .margin({ right: Theme.pagePadding })
+              }
             }
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Off)
             .width('100%')
-            .align(Alignment.Start)
+            .alignItems(VerticalAlign.Center)
 
             Row() {
               this.orderChip('最新', 0)
@@ -215,15 +271,9 @@ export struct CategoryTab {
 
             Scroll() {
               Row() {
-                this.textChip('全部', this.year.length === 0, () => {
-                  this.year = '';
-                  this.reload();
-                })
+                this.filterChip('全部', 'year', '')
                 ForEach(this.years, (y: string) => {
-                  this.textChip(y, this.year === y, () => {
-                    this.year = this.year === y ? '' : y;
-                    this.reload();
-                  })
+                  this.filterChip(y, 'year', y)
                 }, (y: string) => y)
               }
               .padding({ left: Theme.pagePadding, right: Theme.pagePadding })
@@ -235,15 +285,9 @@ export struct CategoryTab {
 
             Scroll() {
               Row() {
-                this.textChip('全部', this.tag.length === 0, () => {
-                  this.tag = '';
-                  this.reload();
-                })
+                this.filterChip('全部', 'tag', '')
                 ForEach(this.tags, (t: string) => {
-                  this.textChip(t, this.tag === t, () => {
-                    this.tag = this.tag === t ? '' : t;
-                    this.reload();
-                  })
+                  this.filterChip(t, 'tag', t)
                 }, (t: string) => t)
               }
               .padding({ left: Theme.pagePadding, right: Theme.pagePadding })

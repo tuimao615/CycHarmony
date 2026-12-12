@@ -212,6 +212,16 @@ export interface CommentItem {
   is_liked?: boolean;
   reply_count?: number;
   replies?: CommentItem[];
+  video_id?: number;
+  parent_id?: number | null;
+  pinned?: boolean;
+}
+
+/** 发表评论 / 回复：POST /comments（与网页端 body 一致，parent_id 为空表示主楼） */
+export interface CommentPostBody {
+  video_id: number;
+  content: string;
+  parent_id: number | null;
 }
 
 /** 弹幕列表（后端字段是 items，不是 list） */
